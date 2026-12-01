@@ -689,19 +689,21 @@ try {
   flags.uploadBroken = false;
 
   // --- шлюз не берёт картинку, а текст берёт: рисунок пропускает остальной текст вперёд и уходит после него ---
-  flags.imageDown = "908";
-  await photo("908");
-  ok(await until(() => answers("908").length === 3, 40_000), "шлюз не берёт картинку: весь текст дошёл, не дожидаясь рисунка", JSON.stringify(of("908").map((c) => c.method + ":" + (c.text ?? "").slice(0, 12))));
+  flags.imageDown = "906";
+  await photo("906");
+  ok(await until(() => answers("906").length === 3, 40_000), "шлюз не берёт картинку: весь текст дошёл, не дожидаясь рисунка", JSON.stringify(of("906").map((c) => c.method + ":" + (c.text ?? "").slice(0, 12))));
   await sleep(1500);
-  ok(drawings("908").length === 0 && answers("908").length === 3, "шлюз не берёт картинку: рисунка пока нет, текст не задвоился");
+  ok(drawings("906").length === 0 && answers("906").length === 3, "шлюз не берёт картинку: рисунка пока нет, текст не задвоился");
   flags.imageDown = "";
-  ok(await until(() => drawings("908").length === 1, 60_000) && of("908").at(-1) === drawings("908")[0] && vis(drawings("908")[0].caption) === "Рисунок 1 из 1", "шлюз снова берёт картинки: рисунок дошёл после текста", JSON.stringify(of("908").map((c) => c.method)));
+  ok(await until(() => drawings("906").length === 1, 60_000) && of("906").at(-1) === drawings("906")[0] && vis(drawings("906")[0].caption) === "Рисунок 1 из 1", "шлюз снова берёт картинки: рисунок дошёл после текста", JSON.stringify(of("906").map((c) => c.method)));
   await sleep(1500);
-  ok(drawings("908").length === 1 && answers("908").length === 3, "рисунок дошёл один раз, текст не повторился");
+  ok(drawings("906").length === 1 && answers("906").length === 3, "рисунок дошёл один раз, текст не повторился");
   ok(await until(async () => (await (await fetch(`${BASE}/?k=${LOG_KEY}`)).text()).includes("шлюз не взял рисунок, отправлю его после текста")), "перестановка рисунка видна в журнале");
-  const b908 = claude.length;
-  await text("908", "объясни №2");
-  ok(await until(() => claude.length > b908) && claude[b908].messages.length === 3 && claude[b908].messages[1].content.includes("Ответ: 5"), "память чата записана, хотя рисунок задержался", String(claude[b908]?.messages.length));
+  const b906 = claude.length;
+  await text("906", "объясни №2");
+  ok(await until(() => claude.length > b906) && claude[b906].messages.length === 3 && claude[b906].messages[1].content.includes("Ответ: 5"), "память чата записана, хотя рисунок задержался", String(claude[b906]?.messages.length));
+  // (ответ на вопрос должен уйти до сбоя воркера ниже: иначе после перезапуска он решался бы заново)
+  ok(await until(() => answers("906").length > 3, 20_000), "после задержанного рисунка чат отвечает дальше");
 
   // --- воркер внезапно перезапустился посреди решения (обновление кода, сбой площадки) ---
   await photo("908", "S_CRASH");
