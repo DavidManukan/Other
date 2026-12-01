@@ -43,7 +43,7 @@ export function prettyMath(text: string, sheet = sheetContext(text)): string {
 const DRAWING = "<svg\\s[^>]*\\b(?:xmlns|viewBox)\\b[^>]*>";
 const drawn = () => new RegExp(`${DRAWING}[\\s\\S]*?<\\/svg>`, "gi");
 
-// Сырой ответ модели -> текст (формулы LaTeX остаются как есть) + рисунки отдельно.
+// Сырой ответ модели -> текст (формулы LaTeX, если они есть, остаются как есть) + рисунки отдельно.
 // Код программ (между строками ```) не трогаем вовсе.
 export function splitAnswer(raw: string): { text: string; svgs: string[] } {
   const svgs: string[] = [];
@@ -56,15 +56,18 @@ export function splitAnswer(raw: string): { text: string; svgs: string[] } {
     if (i % 2) return piece;
     let t = piece.replace(drawn(), (m) => (svgs.push(m), ""));
     if (i === last) t = t.replace(new RegExp(`${DRAWING}[\\s\\S]*$`, "i"), ""); // недописанный рисунок в самом конце
-    // запись формул приводим к одному виду («$…$» в одной строке) здесь, один раз для страниц, подписи и текста
-    return normalizeMath(t.replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/^([ \t]*)(?:\*|__)Ответ:?(?:\*|__):?/gm, "$1Ответ:").replace(/^#{1,6}\s+/gm, ""));
+    // запись формул LaTeX приводим к одному виду («$…$» в одной строке) здесь, один раз.
+    // Жирный шрифт Markdown («**Ответ:**») снимаем, но степень в строке кода («a**2 + b**2») не трогаем:
+    // у выделения звёздочки стоят на границах слова, у степени внутри него.
+    return normalizeMath(t.replace(/(?<![\p{L}\p{N}*)\]])\*\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*\*(?![\p{L}\p{N}*(])/gu, "$1").replace(/^([ \t]*)(?:\*|__)Ответ:?(?:\*|__):?/gm, "$1Ответ:").replace(/^#{1,6}\s+/gm, ""));
   }).join("").replace(/\n{3,}/g, "\n\n").trim();
   return { text, svgs };
 }
 
-// Первая строка ответа служебная: «ВИД: страница» или «ВИД: текст». Модель видит предмет и решает, чем отправить ответ;
-// читателю строка не показывается. Вне блоков кода убираем все такие строки, считается первая.
-export type Look = "page" | "text";
+// Раньше первая строка ответа была служебной: «ВИД: страница» или «ВИД: текст». Теперь ответ всегда текст, и модель
+// её не пишет. Но в памяти чата ещё лежат старые ответы с этой строкой, и модель может её повторить: убираем, чтобы
+// читатель её не увидел. Вне блоков кода убираем все такие строки.
+type Look = "page" | "text";
 // Самая первая строка ответа читается терпимо: модель может написать «**ВИД: страница**», «Вид: текст (химия)»,
 // «ВИД — страница». Дальше по тексту убирается только точная запись: строка задания вроде «Вид: несовершенный» остаётся.
 const LOOK_FIRST = /^\s*[*_#>`«"]*\s*вид(?:\s+ответа)?\s*[*_`]*\s*[:—–-]\s*[*_`«"]*\s*(страниц|текст)[^\n]*(?:\n|$)/iu;
@@ -87,11 +90,10 @@ export function lookOf(raw: string): { look: Look | null; text: string } {
   }))).join("");
   return { look, text: cut ? text.replace(/^\s*\n/, "") : raw };
 }
-export const lookLine = (look: Look | null | undefined): string => (look ? `ВИД: ${look === "page" ? "страница" : "текст"}\n` : "");
 
 // ---------- таблицы ----------
-// Таблицу модель пишет строками «| a | b |» с чертой «|---|---|» под шапкой. В тексте она уходит моноширинным блоком
-// с выровненными столбцами (ровнять пробелами модель не умеет, это делает код), на странице рисуется настоящей таблицей.
+// Таблица в сообщении идёт строками через черту, без линий и выравнивания: «x | y | F». Так её пишет сама модель.
+// Если она по привычке написала таблицу Markdown («| a | b |» с чертой «|---|---|» под шапкой), переводим её в тот же вид.
 // Строка таблицы -> ячейки. Черта внутри формулы $…$ (модуль) ячейки не делит. null: это не строка таблицы
 export function cells(line: string): string[] | null {
   const t = line.trim();
@@ -132,39 +134,56 @@ export function tableAt(lines: string[], i: number): { rows: string[][]; end: nu
   const n = Math.max(...rows.map((r) => r.length));
   return { rows: rows.map((r) => Array.from({ length: n }, (_, j) => r[j] ?? "")), end };
 }
-export const TABLE_W = 30; // столько знаков моноширинного шрифта помещается в строку сообщения на телефоне
-// Ширина в знакоместах: комбинируемые знаки (черта над AB, стрелка вектора) места не занимают, эмодзи и иероглифы занимают два
-const wide = (s: string) => [...s.normalize("NFC")].reduce((n, ch) => n + (/\p{M}|[\u200B-\u200D\u2060\uFE0F]/u.test(ch) ? 0 : /\p{Emoji_Presentation}|[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFF00-\uFF60]/u.test(ch) ? 2 : 1), 0);
-// Таблица для сообщения. Узкая: блок с ровными столбцами. Широкая строка в блоке перенеслась бы и столбцы рассыпались бы,
-// поэтому широкая таблица идёт строками через черту, без выравнивания.
-export function textTable(rows: string[][]): string {
-  const w = rows[0].map((_, j) => Math.max(...rows.map((r) => wide(r[j]))));
-  if (w.reduce((a, b) => a + b, 0) + 3 * (w.length - 1) > TABLE_W || rows.some((r) => r.some((c) => c.includes("`")))) {
-    // два столбца: строки через черту. Больше: каждая строка таблицы идёт своим блоком «столбец: значение»,
-    // иначе длинная строка через черты переносится где попало и столбцы уже не прочитать
-    if (rows[0].length < 3) return [rows[0].join(" | "), "—".repeat(8), ...rows.slice(1).map((r) => r.join(" | "))].join("\n");
-    const head = rows[0];
-    return rows.slice(1).map((r) => [head[0] && r[0] ? `${head[0]}: ${r[0]}` : r[0] || head[0], ...r.slice(1).flatMap((c, j) => (c ? [`  ${head[j + 1] ? `${head[j + 1]}: ` : ""}${c}`] : []))].filter(Boolean).join("\n")).join("\n");
-  }
-  const line = (r: string[]) => r.map((c, j) => c + " ".repeat(w[j] - wide(c))).join(" | ").trimEnd();
-  return ["```", line(rows[0]), w.map((x) => "-".repeat(x)).join("-+-"), ...rows.slice(1).map(line), "```"].join("\n");
+export const textTable = (rows: string[][]): string => rows.map((r) => r.join(" | ").replace(/ {2,}/g, " ").trim()).join("\n");
+
+// Знаки с клавиатуры: умножение «*», минус «-», деление «/». Модель пишет так сама; сюда попадает то, что она написала
+// по привычке или формулой LaTeX. Знак × между родителями в скрещивании (♀Aa × ♂aa) остаётся.
+const signs = (line: string): string => {
+  const cross = !/[♀♂]/.test(line);
+  // код в `…` не трогаем: в нём знаки значат своё
+  const t = line.split(/(`[^`\n]+`)/).map((piece, i) => {
+    if (i % 2) return piece;
+    // (пометка справа от преобразования «| ·4» остаётся отдельно от своей черты: «| *4»)
+    const out = piece.replace(/(\|[ \t])?\s*[·⋅∙]\s*/g, (_m, bar?: string) => (bar ? "| *" : "*")).replace(/−/g, "-").replace(/\s*÷\s*/g, "/");
+    return cross ? out.replace(/(?<=[\p{L}\p{N})\]])\s*×\s*(?=[\p{L}\p{N}(\[√-])/gu, "*") : out;
+  }).join("");
+  return stars(t);
+};
+// WhatsApp выделяет жирным текст между двумя звёздочками и сами звёздочки прячет: «(a + b)*c*(d + e)» показал бы
+// «(a + b)c(d + e)». Открывающей он считает звёздочку не после буквы или цифры, закрывающей не перед ними.
+// Строку, где такая пара есть, пишем с пробелами вокруг звёздочек: тогда выделения нет.
+const WORD = /[\p{L}\p{Nd}]/u;
+export function stars(t: string): string {
+  const at = [...t.matchAll(/\*/g)].map((m) => m.index);
+  if (at.length < 2) return t;
+  const opens = (i: number) => (i === 0 || !WORD.test(t[i - 1])) && i + 1 < t.length && !/[\s*]/.test(t[i + 1]);
+  const closes = (j: number) => !/[\s*]/.test(t[j - 1]) && (j + 1 >= t.length || !WORD.test(t[j + 1]));
+  const risky = at.some((i, k) => opens(i) && at.slice(k + 1).some((j) => j > i + 1 && closes(j)));
+  return risky ? t.replace(/[ \t]*\*[ \t]*/g, " * ").trim() : t;
 }
 
-// Текст с формулами LaTeX -> текст для WhatsApp: формулы знаками Юникода, код программ как есть, таблицы блоком
+// Ответ модели -> текст для WhatsApp: формулы в строку знаками, код программ как есть, таблицы строками через черту.
+// Формулу LaTeX, если модель её всё же написала, переводим в ту же запись: сырой разметки читатель не видит никогда.
 export function plainText(text: string): string {
   // признак задания про электронную таблицу считаем один раз по всему тексту: слово «ячейка» стоит до таблицы,
   // а адреса A1 и C2 в ней самой и после неё
   const sheet = sheetContext(text);
   // В строке-заголовке задания («№A1», «Часть 2 – B1 (C3)») буква с цифрой это номер, а не формула: индексы там не ставим
-  const plain = (t: string) => t.split("\n").map((l) => prettyMath(stripTex(plainMath(l)), sheet || (HEAD.test(l) && l.trim().length <= 60))).join("\n");
+  // (в заголовке «Вариант 1 · №3» точка это разделитель, а не умножение: знаки там не меняем)
+  const plain = (t: string) => t.split("\n").map((l) => {
+    const head = HEAD.test(l) && l.trim().length <= 60;
+    const out = prettyMath(stripTex(plainMath(l)), sheet || head);
+    return head ? out : signs(out);
+  }).join("\n");
   return text.split(/(```[\s\S]*?```)/).map((piece, i) => {
     if (i % 2) return piece;
     if (!/^[ \t]*\|.*\|[ \t]*$/m.test(piece)) return plain(piece);
     const lines = piece.split("\n");
     const out: string[] = [];
     let buf: string[] = [];
+    let table = false; // прошлым куском была таблица: две таблицы подряд разделяем пустой строкой, иначе они сольются в одну
     const flush = () => {
-      if (buf.length) out.push(plain(buf.join("\n")));
+      if (buf.length) (out.push(plain(buf.join("\n"))), (table = false));
       buf = [];
     };
     for (let k = 0; k < lines.length; k++) {
@@ -174,7 +193,9 @@ export function plainText(text: string): string {
         continue;
       }
       flush();
+      if (table) out.push("");
       out.push(textTable(t.rows.map((r) => r.map((c) => plain(c).replace(/\s+/g, " ").trim()))));
+      table = true;
       k = t.end;
     }
     flush();
@@ -182,7 +203,6 @@ export function plainText(text: string): string {
   }).join("");
 }
 
-export const RULE = "——————————"; // черта между заданиями: длинное тире есть в любом шрифте
 // «№3», «Вариант 1 · №3», «Физика · №1»; номер с буквой без знака № («A1», «В2.») тоже заголовок, если стоит в строке один
 export const HEAD = /^\s*(([^·\n]{1,30}·\s*){0,2}(№|Задание|Задача)|Исправляю|Вариант\s|[A-ZА-ЯЁ]\d{1,2}[.)]?\s*$)/;
 // (граница слова \b кириллицу не понимает, поэтому конец слова проверяем сами)
@@ -334,35 +354,44 @@ export function mergeFix(parts: string[], svgs: string[], fix: { parts: string[]
     taken.add(at);
     changed.push(name.replace(/^Исправляю\s+/, ""));
   }
-  // Рисунок из исправления заменяет прежний рисунок своего задания. Задание ищем так же мягко, как само исправление:
-  // точное совпадение подписи, потом номер. Рисунок без подписи относим к единственному исправленному заданию.
-  const owner = (svg: string, list: string[]): number => {
-    const label = figureLabel(svg), k = headKey(label), id = taskId(label);
-    const exact = list.findIndex((x) => k !== "" && headOf(x) === k);
-    if (exact >= 0) return exact;
-    const hit = id ? list.flatMap((x, i) => {
-      const t = taskId(x);
-      return t && t.num === id.num && (!id.variant || !t.variant || t.variant === id.variant) && (!id.subject || !t.subject || t.subject === id.subject) ? [i] : [];
-    }) : [];
-    return hit.length === 1 ? hit[0] : -1;
-  };
+  // Рисунок из исправления заменяет прежний рисунок своего задания.
+  // Рисунок без подписи относим к единственному исправленному заданию.
   const redone = new Set<number>();
   for (const s of fix.svgs) {
-    const at = owner(s, out);
+    const at = ownerOf(s, out);
     if (at >= 0) redone.add(at);
     else if (taken.size === 1) redone.add([...taken][0]);
   }
-  return { parts: out, svgs: [...svgs.filter((s) => !redone.has(owner(s, out))), ...fix.svgs], changed, lost };
+  return { parts: out, svgs: [...svgs.filter((s) => !redone.has(ownerOf(s, out))), ...fix.svgs], changed, lost };
 }
 
-// Короткий список ответов: в начале сообщения или подписью к первой странице. На маленьком экране видно прежде всего его.
+// Задание, к которому относится рисунок: по подписи в его левом верхнем углу. Ищем так же мягко, как исправление:
+// точное совпадение заголовка, потом номер (вариант и предмет сужают выбор, если названы). -1: задание не нашлось.
+export function ownerOf(svg: string, list: string[]): number {
+  const label = figureLabel(svg), k = headKey(label), id = taskId(label);
+  const exact = list.findIndex((x) => k !== "" && headOf(x) === k);
+  if (exact >= 0) return exact;
+  const hit = id ? list.flatMap((x, i) => {
+    const t = taskId(x);
+    return t && t.num === id.num && (!id.variant || !t.variant || t.variant === id.variant) && (!id.subject || !t.subject || t.subject === id.subject) ? [i] : [];
+  }) : [];
+  return hit.length === 1 ? hit[0] : -1;
+}
+
+// От задания есть только заголовок: ответ оборвался сразу после него. Отдельным сообщением такое задание не идёт.
+const bare = (part: string): boolean => {
+  const rows = part.split("\n").map((l) => l.trim()).filter(Boolean);
+  return rows.length === 1 && HEAD.test(rows[0]) && rows[0].length <= 60;
+};
+
+// Короткий список ответов: он идёт первым сообщением. На маленьком экране видно прежде всего его.
 export function card(parts: string[], title = "✅ Ответы"): string {
   const lines = parts.map((p, n) => {
     const rows = p.replace(/```[\s\S]*?```/g, "").split("\n").map((l) => l.trim());
     const head = (rows.find((l) => HEAD.test(l) && l.length <= 60) ?? `Задание ${n + 1}`).replace(/[:.]+$/, "").slice(0, 40);
-    // задания без ответа: условие не видно целиком (нужно переснять) или это доказательство
+    // задания без ответа: условие не видно целиком (нужно переснять), это доказательство, или ответ оборван на заголовке
     let answer = joined(answersOf(rows))
-      || (rows.some((l) => /^Не видно:/.test(l)) ? "не видно условия, пересними ближе" : rows.some((l) => DONE.test(l) || /решено выше/i.test(l)) ? "решено выше" : "см. решение");
+      || (rows.some((l) => /^Не видно:/.test(l)) ? "не видно условия, пересними ближе" : rows.some((l) => DONE.test(l) || /решено выше/i.test(l)) ? "решено выше" : bare(p) ? "не дописано" : "см. решение");
     // («уравнения 1)–4) в решении.» в списке ничего не говорит: такой ответ выше отброшен, и здесь стоит «см. решение»)
     if (answer.length > 140) {
       // режем по смыслу: после целого пункта, иначе после запятой, и только потом по слову
@@ -399,9 +428,6 @@ function pieces(block: string, max: number): string[] {
   return out;
 }
 
-// Собирает ответ в одно сообщение: сверху список ответов, ниже решения по порядку.
-// Если всё не помещается в max знаков, делит на несколько сообщений по границам заданий.
-// title: свой заголовок списка ответов («Исправление…»); с ним список стоит сверху, даже если задание одно.
 // Текст, который переписывают в тетрадь: служебная строка ответа в нём мешает.
 // «Ответ: сочинение, 250 слов.» уходит в заголовок («№27 · 250 слов»), «Ответ: уравнения 1)–4) в решении.» убирается совсем.
 export function tidy(part: string): string {
@@ -469,28 +495,26 @@ function valueOf(answer: string): string | null {
   return /[.!?…]$/.test(rest) ? rest : rest + m[2];
 }
 
-export function compose(parts: string[], max: number, title?: string): string[] {
-  if (!parts.length) return [];
-  // краткие задания (тест) целиком видны в списке ответов: отдельными блоками их не повторяем
-  const blocks = parts.length > 1 || title ? [card(parts, title), ...parts.filter((p) => !brief(p)).map(tidy)] : parts.map(tidy);
-  const whole = blocks.join(`\n${RULE}\n`);
-  if (whole.length <= max) return [whole];
-  const out: string[] = [];
-  let cur = "";
-  for (const block of blocks) {
-    const next = cur ? `${cur}\n${RULE}\n${block}` : block;
-    if (next.length <= max) {
-      cur = next;
-      continue;
-    }
-    if (cur) out.push(cur);
-    const cut = pieces(block, max);
-    cur = cut.pop() ?? "";
-    out.push(...cut);
-  }
-  if (cur) out.push(cur);
-  return out.length > 1 ? out.map((m, i) => `(${i + 1}/${out.length})\n${m}`) : out;
+// Сообщения ответа по порядку. Первым идёт список ответов (если заданий больше одного или у списка свой заголовок),
+// дальше каждое задание своим сообщением. Краткое задание (заголовок и ответ) целиком видно в списке и отдельно не повторяется.
+// Задание длиннее max знаков делится по строкам на несколько сообщений.
+// Рисунок идёт сразу за своим заданием: число в раскладке это его номер в svgs. Рисунок, для которого задание не нашлось, идёт в конце.
+export function layout(parts: string[], svgs: string[], max: number, title?: string): (string | number)[] {
+  if (!parts.length) return svgs.map((_s, i) => i);
+  const split = (block: string) => (block.length <= max ? [block] : pieces(block, max));
+  const listed = parts.length > 1 || Boolean(title);
+  const own = svgs.map((s) => (parts.length === 1 ? 0 : ownerOf(s, parts)));
+  const out: (string | number)[] = listed ? split(card(parts, title)) : [];
+  parts.forEach((p, n) => {
+    if (!(listed && (brief(p) || bare(p)))) out.push(...split(tidy(p)));
+    own.forEach((at, i) => at === n && out.push(i));
+  });
+  own.forEach((at, i) => at < 0 && out.push(i));
+  return out;
 }
+// То же без рисунков: только текстовые сообщения
+export const compose = (parts: string[], max: number, title?: string): string[] =>
+  layout(parts, [], max, title).filter((x): x is string => typeof x === "string");
 
 // Оборванный ответ продолжается со следующей строки: недописанную строку и недорисованный рисунок убираем,
 // иначе на стыке получится каша из обрывка и его повтора

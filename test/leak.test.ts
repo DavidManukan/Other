@@ -2,14 +2,11 @@
 // Проверяется всё, что уходит в чат: запасной текст, подпись с ответами, страница и подписи на рисунках.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { pageHtml } from "../src/page.ts";
 import { fixSvg } from "../src/svg.ts";
 import { normalizeMath, stripTex, texLeak, texToPlain } from "../src/tex.ts";
 import { card, compose, plainText, splitAnswer } from "../src/text.ts";
 
 const parts = (text: string) => text.split(/(?:^|\n)[ \t]*@@@[^\n]*(?:\n|$)/).map((t) => t.trim()).filter(Boolean);
-// видимый текст страницы: без стилей, рисунков и кода программ
-const seen = (html: string) => html.replace(/<style[\s\S]*?<\/style>|<svg[\s\S]*?<\/svg>|<pre[\s\S]*?<\/pre>/g, " ").replace(/<[^>]+>/g, " ");
 
 // Ответы, записанные не по правилам: другие ограничители, формулы в несколько строк, команды без знаков $
 const CROOKED: Record<string, string> = {
@@ -67,31 +64,26 @@ F = ma \Rightarrow a = \frac{F}{m} = \frac{10}{2} = 5 м/с^2
 Ответ: 5 м/с².`,
 };
 
-test("сырая разметка LaTeX не доходит до человека ни в тексте, ни в подписи, ни на странице", () => {
+test("сырая разметка LaTeX не доходит до человека ни в сообщениях, ни в списке ответов", () => {
   for (const [name, raw] of Object.entries(CROOKED)) {
-    const { text, svgs } = splitAnswer(raw);
+    const { text } = splitAnswer(raw);
     const all = parts(text);
     const plain = all.map(plainText);
-    assert.equal(texLeak(compose(plain, 12000).join("\n")), null, `${name}: запасной текст`);
-    assert.equal(texLeak(card(plain)), null, `${name}: подпись`);
-    assert.equal(texLeak(seen(pageHtml(all, svgs, "", ""))), null, `${name}: страница`);
+    assert.equal(texLeak(compose(plain, 12000).join("\n")), null, `${name}: сообщения`);
+    assert.equal(texLeak(card(plain)), null, `${name}: список ответов`);
   }
 });
 
 test("формулы, записанные не по правилам, всё равно читаются верно", () => {
   const plain = (raw: string) => parts(splitAnswer(raw).text).map(plainText).join("\n");
-  assert.equal(plain(CROOKED["скобки \\( \\) и \\[ \\]"]), "№1\nРешение:\nx = (−b ± √D)/(2a)\nТогда x₁ = 2, x₂ = 3.\nОтвет: 2; 3.");
-  assert.equal(plain(CROOKED["двойные знаки и система в несколько строк"]), "№2\nсистема: x + y = 5; x − y = 1\nСкладываем: 2x = 6, x = 3.\nОтвет: (3; 2).");
-  assert.equal(plain(CROOKED["команды без знаков $"]), "№3\nПо формуле x = 1/2 получаем √16 = 4, значит α = 30°.\nПлощадь S(ABC) = 1/2 · a · h = 12 см².\nОтвет: 12 см².");
+  assert.equal(plain(CROOKED["скобки \\( \\) и \\[ \\]"]), "№1\nРешение:\nx = (-b ± √D)/(2a)\nТогда x₁ = 2, x₂ = 3.\nОтвет: 2; 3.");
+  assert.equal(plain(CROOKED["двойные знаки и система в несколько строк"]), "№2\nсистема: x + y = 5; x - y = 1\nСкладываем: 2x = 6, x = 3.\nОтвет: (3; 2).");
+  assert.equal(plain(CROOKED["команды без знаков $"]), "№3\nПо формуле x = 1/2 получаем √16 = 4, значит α = 30°.\nПлощадь S(ABC) = 1/2*a*h = 12 см².\nОтвет: 12 см².");
   assert.equal(plain(CROOKED["формула с переносом строки"]), "№4\nсистема: x > 1; x < 5\nОтвет: x ∈ (1; 5)");
   // одинокий знак $ строки не склеивает: формулы, которая переходила бы через перенос, тут нет
   assert.equal(plain(CROOKED["знак $ без пары"]), "№5\nФормула оборвана: x = 5\nи ещё одна y = a/b\nОтвет: 5.");
   assert.equal(plain(CROOKED["окружение без знаков $"]), "№9\na = b + c; d = e\nОтвет: готово, да.");
   assert.equal(plain(CROOKED["физика без знаков $"]), "№12\nДано:\nm = 2 кг\nНайти: a\nРешение:\nF = ma ⇒ a = F/m = 10/2 = 5 м/с²\nОтвет: 5 м/с².");
-  // на странице такие формулы набраны по-настоящему, а не показаны текстом
-  const html = pageHtml(parts(splitAnswer(CROOKED["команды без знаков $"]).text), [], "", "");
-  assert.ok((html.match(/class="katex"/g) ?? []).length >= 4, html);
-  assert.ok(!html.includes('class="raw"'));
 });
 
 test("запись формул приводится к одному виду: пара знаков $ в одной строке", () => {
@@ -141,7 +133,6 @@ test("редкие команды в формулах переводятся в 
 });
 
 const plainOf = (raw: string) => parts(splitAnswer(raw).text).map(plainText).join("\n");
-const pageOf = (raw: string) => pageHtml(parts(splitAnswer(raw).text), [], "", "");
 
 test("команды, которых нет в списках, не показываются ни командой, ни голым именем", () => {
   const cases: Record<string, string> = {
@@ -159,7 +150,6 @@ test("команды, которых нет в списках, не показы
     const out = plainOf(raw);
     assert.equal(out, want, raw);
     assert.equal(texLeak(out), null, raw);
-    assert.equal(texLeak(seen(pageOf(raw))), null, raw);
   }
   // проверка замечает и команду, которой нет в списках: так тесты увидят пробел в списках
   assert.notEqual(texLeak(String.raw`Слово \foo{x}`), null);
@@ -170,21 +160,18 @@ test("команды, которых нет в списках, не показы
 
 test("формула внутри \\text{…} формулы не оставляет лишней скобки", () => {
   assert.equal(plainOf(String.raw`Ответ: $y = 2 \text{ при $x = 1$}$`), "Ответ: y = 2 при x = 1");
-  assert.equal(plainOf(String.raw`Решение: $S = a \cdot b \text{ (где $a$ и $b$ — стороны)}$`), "Решение: S = a · b (где a и b — стороны)");
-  assert.ok(!/[{}]/.test(seen(pageOf(String.raw`Ответ: $y = 2 \text{ при $x = 1$}$`))));
+  assert.equal(plainOf(String.raw`Решение: $S = a \cdot b \text{ (где $a$ и $b$ — стороны)}$`), "Решение: S = a*b (где a и b — стороны)");
 });
 
 test("норма \\|a\\| без знаков $ становится ‖a‖", () => {
   const raw = String.raw`Норма \|a\| = 5, а также \|b\|.` + "\n" + String.raw`Ответ: \|a\| = 5`;
   assert.equal(plainOf(raw), "Норма ‖a‖ = 5, а также ‖b‖.\nОтвет: ‖a‖ = 5");
-  assert.equal(texLeak(seen(pageOf(raw))), null);
 });
 
 test("одинокий знак $ не склеивает строки и не превращает текст в формулу", () => {
   const regex = "Шаблон `^\\d+$` проверяет цифры.\nДлина строки равна 5.\nШаблон `^[a-z]+$` проверяет буквы.";
   assert.equal(splitAnswer(regex).text, regex);
   assert.equal(plainOf(regex), regex);
-  assert.ok(!pageOf(regex).includes('class="katex"'));
   assert.equal(splitAnswer("Шаблоны `^\\d+$` и `^[a-z]+$` разные.").text, "Шаблоны `^\\d+$` и `^[a-z]+$` разные.");
   assert.equal(splitAnswer("Курс доллара: 1$ = 90 рублей.\nЗа 3$ заплатим 270 рублей.").text.split("\n").length, 2);
   // формула, которая и правда переходит на другую строку, склеивается по-прежнему
@@ -196,7 +183,6 @@ test("путь к файлу Windows остаётся как есть, даже 
     assert.equal(splitAnswer(raw).text, raw);
     assert.equal(plainOf(raw), raw);
     assert.equal(texLeak(raw), null);
-    assert.ok(seen(pageOf(raw)).includes(raw), raw);
   }
   // формула без пробелов после двоеточия путём не считается
   assert.equal(plainOf(String.raw`$f:\mathbb{R}\to\mathbb{R}$`), "f:ℝ→ℝ");
@@ -215,7 +201,6 @@ test("обратная черта в обычном тексте и код в `�
     assert.equal(splitAnswer(raw).text, raw, raw);
     assert.equal(plainOf(raw), raw, raw);
   }
-  assert.ok(seen(pageOf("Шаблон `\\(\\d{3}\\) \\d{3}-\\d{2}` находит номер.")).includes("`\\(\\d{3}\\) \\d{3}-\\d{2}`"));
   // формулы рядом с кодом разбираются как обычно
   assert.equal(plainOf("Пусть \\(x^2\\) и код `a` ok \\frac{1}{2}"), "Пусть x² и код `a` ok 1/2");
 });

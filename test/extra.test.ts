@@ -171,7 +171,7 @@ test("исправление после второй проверки подпи
   const fix = [plainText("№2\nПересчёт: $3 + 4 = 7$\nОтвет: $7$")];
   const title = "⚠️ Исправление к ответу «№1: 4 см²; №2: 5»";
   assert.equal(card(fix, title), `${title}\n№2: 7`);
-  assert.equal(compose(fix, 12000, title).join("\n"), `${title}\n№2: 7\n——————————\n№2\nПересчёт: 3 + 4 = 7\nОтвет: 7`);
+  assert.deepEqual(compose(fix, 12000, title), [`${title}\n№2: 7`, "№2\nПересчёт: 3 + 4 = 7\nОтвет: 7"]);
   assert.equal(compose(fix, 12000).join("\n"), "№2\nПересчёт: 3 + 4 = 7\nОтвет: 7"); // обычный ответ из одного задания идёт без списка
   assert.ok(card(fix).startsWith("✅ Ответы\n"));
 });
