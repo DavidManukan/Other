@@ -9,18 +9,17 @@
 // Готовое решение до отправки перепроверяет вторая модель; найденную ошибку исправляет основная, и человеку
 // приходит один, уже проверенный ответ. Исправлений вдогонку нет.
 //
-// Чем отправить ответ, решает его содержание: математика и физика уходят картинками-страницами «как в тетради»
-// (формулы набраны, рисунок рядом с задачей), остальное текстом, рисунки к тексту отдельными картинками.
-// Если браузер Cloudflare недоступен, страницы тоже уходят текстом.
+// Ответ всегда уходит текстом: первым сообщением список ответов, дальше каждое задание своим сообщением по порядку.
+// Картинкой приходит только рисунок (чертёж, график), сразу за сообщением своего задания.
 import { DurableObject } from "cloudflare:workers";
 import type Anthropic from "@anthropic-ai/sdk";
 import { type Cfg, type Effort, type Env, chatStub, config, hider, isEffort, logKey, lower } from "./config.ts";
 import { type Answer, type Spent, ask, Busy, Fatal, inputTokens, judgeReply, Stopped, tasks, Timeout } from "./claude.ts";
-import { checkPromptFor, judgeText, promptFor, type Style } from "./prompt.ts";
-import { CAPTION_MAX, Green, GreenError, permanent, TooBig } from "./green.ts";
+import { CHECK_PROMPT, judgeText } from "./prompt.ts";
+import { Green, GreenError, permanent, TooBig } from "./green.ts";
 import { renderPng } from "./render.ts";
-import { type SelfTest, SAMPLE_PARTS, SAMPLE_SVG, status } from "./status.ts";
-import { type Look, brief, card, compose, figureLabel, headKey, headOf, lookLine, lookOf, mergeFix, plainText, seam, splitAnswer, tableAt, verdict } from "./text.ts";
+import { type SelfTest, SAMPLE_SVG, status } from "./status.ts";
+import { layout, lookOf, mergeFix, plainText, seam, splitAnswer, verdict } from "./text.ts";
 import { type FileType, base64, clock, fileType, fingerprint, imageSize, imageType } from "./util.ts";
 
 const SEGMENT = 13 * 60_000; // столько работает один кусок (потолок будильника 15 минут)
@@ -45,7 +44,7 @@ const MAX_DRAWINGS = 12;
 const MAX_QUEUE = 10; // заданий в очереди одного чата
 const MAX_SHOTS = 10; // фото в одном задании
 const MAX_PHOTOS = 10; // столько последних фото бот помнит для уточняющих вопросов
-const MSG_MAX = 12_000; // ответ идёт одним сообщением; длиннее этого делим по границам заданий
+const MSG_MAX = 12_000; // предел длины одного сообщения: задание длиннее делится по строкам
 const PHOTO_CHUNK = 1_000_000; // значение в хранилище ограничено по размеру, фото режем на части
 const PHOTO_MAX = 5_000_000; // больше не берём: такое фото не нужно и бьёт по памяти
 const PDF_TOKENS = 150_000; // файл PDF длиннее этого (примерно 60 страниц) в одно решение не берём: это очень дорого и почти всегда ошибка
@@ -67,9 +66,9 @@ export const STATUS = "__status"; // имя служебного объекта:
 
 const NUDGE = new Set(["videoMessage", "audioMessage", "documentMessage", "stickerMessage", "locationMessage", "contactMessage"]);
 const EFFORT_WORDS: Record<string, Effort> = { быстро: "low", средне: "medium", умно: "high", макс: "xhigh" };
-const STYLE_NAME: Record<Style, string> = { plain: "обычный", olymp: "олимпиадный" };
-// «олимпиадный режим», «режим олимпиада», «дефолтный режим», «обычный»: слово узнаём по началу, опечатки в окончании не мешают
-const STYLE_WORD = /^(?:режим\s+)?(олимп[а-яё]*|дефолт[а-яё]*|обычн[а-яё]*|стандартн[а-яё]*|default)(?:\s+режим)?$/;
+// Команды прошлых версий: вид ответа («картинкой», «текстом», «авто») и режим записи («олимпиадный режим», «обычный режим»).
+// Теперь режим один. На эти слова отвечаем коротко, чтобы они не ушли модели как вопрос.
+const OLD_MODE = /^(?:картинкой|картинки|текстом|авто|сам|(?:режим\s+)?(?:олимп[а-яё]*|дефолт[а-яё]*|обычн[а-яё]*|стандартн[а-яё]*|default)(?:\s+режим)?)$/;
 
 type Block = { type: "text"; text: string } | { type: "photo"; id: string };
 interface Turn {
@@ -83,16 +82,12 @@ interface Meta {
 interface Opts {
   effort?: Effort;
   fast?: boolean;
-  look?: "auto" | "pages" | "text"; // вид ответа: по содержанию, всегда страницами или всегда текстом
-  style?: Style; // режим записи решения: обычный (только формулы) или олимпиадный (подробно); держится, пока чат не сменит
-  pages?: boolean; // прежняя запись настройки: false значило «текстом»
 }
 // Расход за сутки (UTC). Лежит в служебном объекте.
 interface Day {
   usd: number;
   tokens: number;
   n: number; // запросов к Claude
-  browser: number; // мс работы браузера, который снимает страницы
   unpriced?: number; // запросов, посчитанных примерно (модель с неизвестной ценой, оборванный поток)
 }
 // Общие настройки бота из служебного объекта
@@ -136,12 +131,12 @@ interface Outcome {
   empty: boolean;
   noted?: boolean; // пометки «оборван» и «не дорешала» уже отправлены
   unchecked?: boolean; // сказано, что вторая проверка не состоялась
+  nodraw?: boolean; // сказано, что часть рисунков не получилась
   capped?: string; // ответ оборван дневным лимитом: это сообщение уходит после него
 }
 interface Job {
   id: string;
   at: number;
-  style?: Style; // режим записи, с которым работа принята: её проверка и разбор замечаний идут с ним же
   kind: "image" | "text";
   text?: string;
   fwd?: boolean; // текст переслан из другого чата
@@ -149,7 +144,7 @@ interface Job {
   notes: string[]; // сообщения владельца, которые пришли к этим фото, пока шло решение
   quotes: string[]; // пересланные сообщения к этим фото: это материал, а не указания
   fetches: number; // сколько раз фото не скачалось из-за временного сбоя шлюза
-  phase: "solve" | "draw";
+  phase: "solve" | "draw"; // "draw" ставила прошлая версия бота, когда текст ушёл и остались рисунки: такие работы досылаем
   step: number; // сколько раз ответ уже продолжали
   tries: number; // попытки текущего куска
   effort: Effort;
@@ -158,23 +153,20 @@ interface Job {
   redo?: number; // сколько раз начатое решение выбрасывали из-за нового фото или уточнения
   asked?: number; // когда начался первый запрос к Claude по этой работе: в первую минуту новое фото ещё добавляется к ней
   past?: number; // отметка памяти чата, из которой в запросы этой работы взята прошлая работа (0: не взята)
-  look?: Look; // чем отправить ответ, по мнению модели: страницами или текстом
   check?: Check; // вторая проверка идёт
   verified?: "ok" | "fixed" | "skip" | "failed"; // чем она кончилась; failed: не состоялась, об этом скажем после ответа
   body?: string; // готовый ответ целиком: уйдёт в память чата после доставки
-  parts?: string[]; // он же по заданиям (формулы ещё в LaTeX)
+  parts?: string[]; // он же по заданиям, как написала модель
   turn?: Block[]; // вопрос, на который это ответ: в память чата пара уходит после доставки
   sent: number; // сколько сообщений с ответом уже ушло в чат
   outbox: Out[]; // сообщения с ответом, которые ещё не ушли
-  packed?: boolean; // ответ уже разложен по сообщениям (страницы сняты или собран текст)
-  shot: number; // сколько раз пробовали снять страницы
-  pages: number; // сколько страниц снято
+  packed?: boolean; // ответ уже разложен по сообщениям
   unsure?: number; // шлюз не ответил на отправку первого сообщения из outbox: с этого времени оно могло уйти
   done?: Outcome; // Claude уже ответил, осталось доставить outbox
   down: number; // сколько раз подряд шлюз не принял сообщение
-  svgs: string[]; // рисунки, которые уходят отдельными картинками после текста (если страниц нет)
+  svgs: string[]; // рисунки: каждый уходит картинкой сразу за сообщением своего задания
   drawn: number; // сколько рисунков уже отправлено
-  drawing?: { i: number; tries: number }; // какой рисунок сейчас в работе и какая это попытка
+  lost?: number; // сколько рисунков не получилось отрисовать
   after?: number; // не раньше этого времени (пауза перед повтором или ожидание следующего фото)
   hello?: boolean; // «ещё решаю» уже отправляли
   started?: number;
@@ -189,14 +181,18 @@ interface Job {
   model?: string;
 }
 
-// Сообщение с ответом: текст или картинка из хранилища (страница решения) с подписью
-type Out = string | { img: string; name: string; caption?: string };
+// Сообщение с ответом: текст; рисунок, который ещё не отрисован (svg: его номер в job.svgs, tries: сколько раз рендер начинали);
+// готовая картинка из хранилища с подписью (late: шлюз её один раз не взял, и она пропустила текст вперёд;
+// unsure: с этого времени она могла уйти, перед повтором сверяемся с журналом шлюза)
+type Out = string | { svg: number; name: string; caption: string; tries?: number } | { img: string; name: string; caption?: string; late?: boolean; unsure?: number };
 
+// рисунок, который шлюз один раз не взял и который пропустил текст вперёд
+const late = (x: Out): boolean => typeof x !== "string" && "img" in x && Boolean(x.late);
 const photoKeys = (p: PhotoMeta) => Array.from({ length: p.n }, (_, i) => `photo:${p.id}:${i}`);
 // в начале id стоит время: старые картинки потом находятся по ключу, без чтения самих картинок
 const imageId = () => Date.now().toString(16).padStart(12, "0") + crypto.randomUUID().replace(/-/g, "").slice(0, 20);
 const forwarded = (d: any) => Boolean(d?.isForwarded) || Number(d?.forwardingScore) > 0;
-// Невидимая метка работы в конце подписи: у двух работ подряд подписи «2 / 2» выглядят одинаково,
+// Невидимая метка работы в конце подписи: у двух работ подряд подписи «Рисунок 1 из 1» выглядят одинаково,
 // а в журнале шлюза их нужно различать. Знаки нулевой ширины читатель не видит.
 const stamp = (id: string) => [...id.replace(/\W/g, "").slice(-8)].map((ch) => ["\u200B", "\u200C", "\u2060"][ch.charCodeAt(0) % 3]).join("");
 // Чужой текст (пересланная подпись, цитата) уходит модели в теге, который нельзя закрыть изнутри:
@@ -211,18 +207,8 @@ function count(shots: Shot[]): string {
   return `${n} ${n % 10 === 1 && n % 100 !== 11 ? "файл" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "файла" : "файлов"}`;
 }
 
-// В задании есть таблица
-const tabled = (part: string): boolean => {
-  const lines = part.split("\n");
-  return lines.some((_, i) => tableAt(lines, i) !== null);
-};
-// Модель не назвала вид ответа: страница нужна, если в задании есть формулы, которые в строку читаются плохо
-// (дробь, корень, интеграл, система, вектор), или оно оформлено через «Дано» с формулами
-const heavy = (part: string): boolean =>
-  /\\(?:d?frac|sqrt|int|sum|prod|lim|begin|vec|overline|binom)(?![A-Za-z])/.test(part) || (/^Дано:/m.test(part) && /\$[^$\n]+\$/.test(part));
-
-// «; время: решение 140 с, проверка 95 с, страницы 5 с, отправка 3 с»
-const SPAN: Record<string, string> = { solve: "решение", check: "проверка", judge: "разбор замечаний", pack: "страницы", send: "отправка" };
+// «; время: решение 140 с, проверка 95 с, отправка 3 с»
+const SPAN: Record<string, string> = { solve: "решение", check: "проверка", judge: "разбор замечаний", send: "отправка" };
 const spans = (t?: Record<string, number>): string => {
   const list = Object.keys(SPAN).filter((k) => t?.[k]).map((k) => `${SPAN[k]} ${Math.round(t![k] / 1000)} с`);
   return list.length ? `; время: ${list.join(", ")}` : "";
@@ -315,7 +301,7 @@ export class Chat extends DurableObject<Env> {
 
   // Последнее задание в очереди, если к нему ещё можно добавить фото: работа ждёт или решается не дольше минуты.
   // Позже добавлять нельзя: решение, на которое модель уже потратила минуты, пришлось бы выбросить и оплатить заново.
-  // Готовый ответ (идёт вторая проверка, шлюз лежит, снимаются страницы) тоже не трогаем: новое фото станет следующей работой,
+  // Готовый ответ (идёт вторая проверка, шлюз лежит, уходят сообщения) тоже не трогаем: новое фото станет следующей работой,
   // а прошлую работу и её решение модель увидит в памяти чата и сама поймёт, продолжение это или новое задание.
   private async openJob(): Promise<{ key: string; job: Job; live: boolean } | null> {
     const all = await this.db.list<Job>({ prefix: "job:" });
@@ -336,7 +322,6 @@ export class Chat extends DurableObject<Env> {
     job.lean = undefined;
     job.asked = undefined;
     job.past = undefined;
-    job.look = undefined;
     job.check = undefined;
     job.verified = undefined;
     job.body = undefined;
@@ -345,11 +330,11 @@ export class Chat extends DurableObject<Env> {
     job.done = undefined;
     job.outbox = [];
     job.packed = false;
-    job.shot = 0;
-    job.pages = 0;
     job.unsure = undefined;
     job.sent = 0;
     job.svgs = [];
+    job.drawn = 0;
+    job.lost = undefined;
     job.step = 0;
     job.tries = 0;
     job.down = 0;
@@ -358,10 +343,7 @@ export class Chat extends DurableObject<Env> {
   }
 
   private async photoIn(chatId: string, shot: Shot, mark: Record<string, unknown>) {
-    const style = (await this.options()).style;
-    const found = await this.openJob();
-    // Работа, принятая в другом режиме записи, новых фото не берёт: фото после смены режима решается в новом режиме отдельной работой
-    const open = found && (found.job.style ?? "plain") === style ? found : null;
+    const open = await this.openJob();
     if (open && open.job.shots.length < MAX_SHOTS) {
       // Работа ещё решается: добавляем фото к ней. Ждём чуть дольше, чем был промежуток между прошлыми фото:
       // если идёт серия, следующее фото придёт в том же темпе, и решать лучше один раз всё сразу.
@@ -384,8 +366,7 @@ export class Chat extends DurableObject<Env> {
     }
     const busy = await this.enqueue({ kind: "image", id: shot.id, shots: [shot] }, mark, FIRST_WAIT);
     const what = shot.pdf ? "файл" : "фото";
-    const mode = STYLE_NAME[style];
-    await this.say(chatId, busy ? `📥 Принял ${what}, решу сразу после текущего. Режим: ${mode}.` : `📥 Принял ${what}, решаю. Режим: ${mode}.`);
+    await this.say(chatId, busy ? `📥 Принял ${what}, решу сразу после текущего.` : `📥 Принял ${what}, решаю.`);
   }
 
   private async textIn(chatId: string, id: string, text: string, fwd: boolean, mark: Record<string, unknown>) {
@@ -410,11 +391,9 @@ export class Chat extends DurableObject<Env> {
     await this.db.put({ seen: id ? [...seen.filter((x) => x !== id), id].slice(-200) : seen, meta });
   }
 
-  private async options(): Promise<{ effort: Effort; fast: boolean; look: "auto" | "pages" | "text"; check: boolean; style: Style }> {
+  private async options(): Promise<{ effort: Effort; fast: boolean; check: boolean }> {
     const o = (await this.db.get<Opts>("opts")) ?? {};
-    // Вид ответа выбирается по содержанию, пока чат не попросил другое. PAGES=0 делает видом по умолчанию текст.
-    const look = o.look ?? (o.pages === false || !this.c.pages ? "text" : "auto");
-    return { effort: o.effort ?? this.c.effort, fast: o.fast ?? this.c.fast, look, check: (await this.gate()).check, style: o.style === "olymp" ? "olymp" : "plain" };
+    return { effort: o.effort ?? this.c.effort, fast: o.fast ?? this.c.fast, check: (await this.gate()).check };
   }
 
   // Общие настройки (доступ, дневной лимит, сегодняшний расход) лежат в служебном объекте; чат помнит их полминуты
@@ -485,10 +464,10 @@ export class Chat extends DurableObject<Env> {
       const mine = await this.isOwner(chatId);
       await this.green.send(
         chatId,
-        `pong ✅ модель ${this.c.model}, думает: ${o.effort}, fast ${o.fast ? "вкл" : "выкл"}, пересчёт кодом ${this.c.code ? "вкл" : "выкл"}, вторая проверка ${o.check ? "вкл" : "выкл"}, решение: ${o.look === "auto" ? "авто (математика и физика картинкой, остальное текстом)" : o.look === "pages" ? "картинкой" : "текстом"}, режим: ${STYLE_NAME[o.style]}${queue ? `, в работе: ${queue}` : ""}\n` +
+        `pong ✅ модель ${this.c.model}, думает: ${o.effort}, fast ${o.fast ? "вкл" : "выкл"}, пересчёт кодом ${this.c.code ? "вкл" : "выкл"}, вторая проверка ${o.check ? "вкл" : "выкл"}${queue ? `, в работе: ${queue}` : ""}\n` +
           (mine
-            ? `Команды: решай, стоп, сброс, авто / картинкой / текстом, олимпиадный режим / обычный режим, быстро / средне / умно / макс, fast вкл / fast выкл, проверка вкл / выкл, расход, лимит 3 / лимит выкл, доступ полный / открыть / закрыть\nЖурнал: ${origin}/?k=${await logKey(this.c)}`
-            : "Команды: решай, стоп, сброс, авто / картинкой / текстом, олимпиадный режим / обычный режим") +
+            ? `Команды: решай, стоп, сброс, быстро / средне / умно / макс, fast вкл / fast выкл, проверка вкл / выкл, расход, лимит 3 / лимит выкл, доступ полный / открыть / закрыть\nЖурнал: ${origin}/?k=${await logKey(this.c)}`
+            : "Команды: решай, стоп, сброс") +
           // хозяин по первому сообщению это временно: постоянным его делает переменная
           (mine && !this.c.owners.length && !(await this.gate()).anyone ? `\nСовет: добавь в Cloudflare переменную OWNER со значением ${chatId}, тогда хозяином не сможет стать никто другой.` : ""),
       );
@@ -522,22 +501,8 @@ export class Chat extends DurableObject<Env> {
       await this.green.send(chatId, "Решаю ✅");
       return true;
     }
-    // режим записи решения: держится, пока чат не переключит обратно; доступен любому чату
-    const st = t.match(STYLE_WORD);
-    if (st) {
-      const style: Style = st[1].startsWith("олимп") ? "olymp" : "plain";
-      await this.db.put<Opts>("opts", { ...((await this.db.get<Opts>("opts")) ?? {}), style: style === "olymp" ? style : undefined });
-      await this.green.send(chatId, style === "olymp"
-        ? "Режим: олимпиадный ✅ Расписываю подробно: законы, обоснования, проверка единиц. Вернуть короткую запись: обычный режим."
-        : "Режим: обычный ✅ Только решение, без лишних слов. Подробная запись: олимпиадный режим.");
-      return true;
-    }
-    // вид ответа: расходов не меняет, поэтому доступен любому чату
-    const lk = t.match(/^(картинкой|картинки|текстом|авто|сам)$/);
-    if (lk) {
-      const look = lk[1] === "текстом" ? "text" : lk[1].startsWith("картин") ? "pages" : "auto";
-      await this.db.put<Opts>("opts", { ...((await this.db.get<Opts>("opts")) ?? {}), look, pages: undefined });
-      await this.green.send(chatId, look === "pages" ? "Решения присылаю картинкой ✅" : look === "text" ? "Решения присылаю текстом ✅" : "Вид ответа выбираю сам ✅ Математика и физика картинкой, остальное текстом.");
+    if (OLD_MODE.test(t)) {
+      await this.green.send(chatId, "Режим теперь один ✅ Решения приходят текстом, коротко: Дано, Найти, Решение, Ответ. Каждое задание отдельным сообщением.");
       return true;
     }
     // расходы, лимит, доступ и вторая проверка: всё это про деньги хозяина, поэтому только ему
@@ -594,11 +559,11 @@ export class Chat extends DurableObject<Env> {
     const f = t.match(/^fast\s+(вкл|выкл|on|off)$/);
     if (effort === undefined && !f) return false;
     if (!f && !isEffort(effort)) {
-      await this.green.send(chatId, "Не понял режим. Запись решения: олимпиадный режим / обычный режим. Сколько думать (меняет хозяин): быстро, средне, умно, макс.");
+      await this.green.send(chatId, "Не понял. Сколько думать (меняет хозяин): быстро, средне, умно, макс.");
       return true;
     }
     if (!(await this.isOwner(chatId))) {
-      await this.green.send(chatId, `Режим меняет только хозяин бота. Если это ты, добавь в Cloudflare переменную OWNER со значением ${chatId}`);
+      await this.green.send(chatId, `Сколько думать, меняет только хозяин бота. Если это ты, добавь в Cloudflare переменную OWNER со значением ${chatId}`);
       return true;
     }
     if (f) {
@@ -609,7 +574,7 @@ export class Chat extends DurableObject<Env> {
     }
     if (!isEffort(effort)) return true; // (сюда не доходит: незнакомое слово разобрано выше)
     await this.db.put<Opts>("opts", { ...((await this.db.get<Opts>("opts")) ?? {}), effort });
-    await this.green.send(chatId, `Режим: ${effort} ✅${effort === "low" ? " (быстрее и дешевле)" : effort === "xhigh" || effort === "max" ? " (дольше и дороже)" : ""}`);
+    await this.green.send(chatId, `Думает: ${effort} ✅${effort === "low" ? " (быстрее и дешевле)" : effort === "xhigh" || effort === "max" ? " (дольше и дороже)" : ""}`);
     return true;
   }
 
@@ -630,8 +595,8 @@ export class Chat extends DurableObject<Env> {
     const queue = (await this.db.list({ prefix: "job:", limit: MAX_QUEUE })).size;
     if (queue >= MAX_QUEUE) throw new Error("Слишком много заданий в очереди. Подожди ответов или напиши «стоп».");
     const seq = ((await this.db.get<number>("seq")) ?? 0) + 1;
-    const { effort, style } = await this.options();
-    const job: Job = { ...j, ...(style === "olymp" ? { style } : {}), at: Date.now(), notes: [], quotes: [], fetches: 0, phase: "solve", step: 0, tries: 0, effort, acc: "", sent: 0, outbox: [], shot: 0, pages: 0, down: 0, svgs: [], drawn: 0, msgs: 0, tokens: 0, checks: 0 };
+    const { effort } = await this.options();
+    const job: Job = { ...j, at: Date.now(), notes: [], quotes: [], fetches: 0, phase: "solve", step: 0, tries: 0, effort, acc: "", sent: 0, outbox: [], down: 0, svgs: [], drawn: 0, msgs: 0, tokens: 0, checks: 0 };
     // (нижняя граница нужна только в локальных проверках, где время ускорено: в работе ожидание и так дольше)
     if (wait > 0) job.after = Date.now() + Math.max(wait / this.k, 300);
     await this.db.put({ ...mark, seq, [`job:${String(seq).padStart(9, "0")}`]: job });
@@ -703,7 +668,7 @@ export class Chat extends DurableObject<Env> {
       await this.db.put(key, job);
     };
     try {
-      if (job.phase === "draw") await this.draw(key, job, chatId, origin, save);
+      if (job.phase === "draw") await this.redraw(key, job, chatId, origin, stop.signal, save);
       else await this.solve(key, job, chatId, origin, end, stop.signal, save);
     } catch (e: any) {
       if (stop.signal.reason instanceof Added) {
@@ -718,7 +683,6 @@ export class Chat extends DurableObject<Env> {
       console.log(this.hide(e?.stack ?? e));
       if (e instanceof Delivery) {
         // Ответ готов и лежит в задании. Это не неудачная попытка решения: ждём, пока шлюз оживёт.
-        if (job.phase === "draw") job.tries = Math.max(0, job.tries - 1);
         job.down++;
         if (job.down <= GATEWAY_WAIT.length) {
           job.after = Date.now() + GATEWAY_WAIT[job.down - 1] / this.k;
@@ -727,8 +691,10 @@ export class Chat extends DurableObject<Env> {
           return;
         }
         await this.db.delete(key);
-        await this.note("шлюз не принимал сообщения около часа: ответ не доставлен");
-        return void (await this.say(chatId, "⚠️ Не смог отправить ответ. Пришли фото ещё раз."));
+        // весь текст уже в чате, не ушли только рисунки: фото заново присылать незачем
+        const textDone = job.sent > 0 && !job.outbox.some((x) => typeof x === "string");
+        await this.note(textDone ? "шлюз не принимал рисунки около часа: ответ ушёл без них" : "шлюз не принимал сообщения около часа: ответ не доставлен");
+        return void (await this.say(chatId, textDone ? "(рисунки отправить не вышло)" : "⚠️ Не смог отправить ответ. Пришли фото ещё раз."));
       }
       const retry = job.tries < MAX_TRIES;
       if (e instanceof Timeout && retry) {
@@ -839,7 +805,7 @@ export class Chat extends DurableObject<Env> {
         const bills: Spent[] = [];
         const t0 = Date.now();
         try {
-          a = await ask(this.c, { messages, effort: job.effort, fast, until: end - SEGMENT_TAIL / this.k, stop, system: promptFor(job.style), spent: (s) => bills.push(s) });
+          a = await ask(this.c, { messages, effort: job.effort, fast, until: end - SEGMENT_TAIL / this.k, stop, spent: (s) => bills.push(s) });
         } finally {
           lap(job, "solve", t0);
           clearTimeout(hello);
@@ -863,10 +829,8 @@ export class Chat extends DurableObject<Env> {
       }
 
       // 2. Ответ готов. С этой записи Claude по этой работе больше не спрашиваем: дальше только доставка
-      // первая строка ответа служебная: модель называет, чем его отправить (страницами или текстом)
-      const seen = lookOf(full);
-      job.look = seen.look ?? undefined;
-      const { text, svgs } = splitAnswer(seen.text);
+      // (строку «ВИД: …» прошлых версий модель может повторить по памяти чата: до читателя она не доходит)
+      const { text, svgs } = splitAnswer(lookOf(full).text);
       job.parts = tasks(text);
       job.svgs = [...new Set(svgs)].slice(0, MAX_DRAWINGS);
       job.body = job.parts.join("\n\n");
@@ -882,26 +846,54 @@ export class Chat extends DurableObject<Env> {
     // 3. Вторая проверка: до отправки. Пока она не закончена, ответ не уходит; ошибка исправляется здесь же
     if (!job.verified && !(await this.verify(job, chatId, end, stop, save))) return;
 
-    // 4. Раскладываем ответ по сообщениям (страницы-картинки или текст) и отправляем
-    if (!job.packed) {
-      const t0 = Date.now();
-      await this.pack(job, stop, save);
-      lap(job, "pack", t0);
+    // 4. Раскладываем ответ по сообщениям и отправляем
+    if (!job.packed) await this.pack(job, save);
+    else if (job.lost === undefined) {
+      // Ответ разложила прошлая версия бота: в её очереди только текст, рисунки она слала потом. Ставим их в конец очереди.
+      job.outbox.push(...this.drawings(job, job.svgs.map((_s, i) => i)).slice(job.drawn));
+      job.lost = 0;
+      await save();
     }
+    // Память чата и задание без вопроса пишем одной записью: после перезапуска пара не добавится второй раз.
+    // Пишем, как только ушёл весь текст: если шлюз потом не возьмёт рисунок, решение в памяти чата всё равно останется.
+    const remember = async () => {
+      const turn = job.turn;
+      if (!turn) return;
+      job.turn = undefined;
+      job.parts = undefined;
+      if (epoch !== this.epoch || !(job.body || job.svgs.length)) return;
+      // в памяти ответ лежит таким, каким его написала модель
+      await this.db.put({ hist: this.trimHistory([...(await this.history()), { role: "user", content: turn }, { role: "assistant", content: job.body || "[рисунок]" }]), [key]: job });
+    };
+    // Итоговые пометки уходят тоже сразу после текста, до оставшихся рисунков: если шлюз потом не возьмёт рисунок,
+    // человек всё равно узнает, что ответ оборван или не перепроверен. Каждая уходит один раз.
+    const notes = async () => {
+      const a = job.done!;
+      if (a.empty && !job.svgs.length) return; // пустой ответ: о нём скажет итог
+      if (!a.noted && (a.refused || a.cut)) {
+        a.noted = true; // пометка уходит один раз, даже если объект перезапустится до конца работы
+        await save();
+        if (a.refused) await this.say(chatId, "(дорешал не всё: пересними оставшиеся задания)");
+        if (a.cut) await this.say(chatId, a.capped ?? CUT_NOTE); // оборван лимитом: прислать остальное отдельно сейчас не выйдет, поэтому говорим про лимит
+      }
+      if (job.verified === "failed" && !a.unchecked) {
+        // человеку обещали перепроверку, а она не состоялась: говорим об этом один раз
+        a.unchecked = true;
+        await save();
+        await this.say(chatId, UNCHECKED);
+      }
+    };
+    const texted = async () => {
+      await remember();
+      await notes();
+    };
     const sending = Date.now();
     try {
-      await this.flush(key, job, chatId, origin, stop);
+      await this.flush(key, job, chatId, origin, stop, texted);
     } finally {
       lap(job, "send", sending);
     }
-    // Память чата и задание без вопроса пишем одной записью: после перезапуска пара не добавится второй раз
-    const turn = job.turn;
-    job.turn = undefined;
-    job.parts = undefined;
-    if (turn && epoch === this.epoch && (job.body || job.svgs.length)) {
-      // в памяти ответ лежит таким, каким его написала модель: со служебной строкой вида
-      await this.db.put({ hist: this.trimHistory([...(await this.history()), { role: "user", content: turn }, { role: "assistant", content: lookLine(job.look) + (job.body || "[рисунок]") }]), [key]: job });
-    }
+    await texted();
 
     // 5. Итог
     const a = job.done!;
@@ -909,91 +901,55 @@ export class Chat extends DurableObject<Env> {
     if (a.empty && !job.svgs.length) {
       return await this.finish(key, job, chatId, a.refused ? "Не получилось решить. Пересними задание." : a.cut ? "Задание слишком длинное. Сфоткай одно задание." : "Пустой ответ. Пришли фото ещё раз.");
     }
-    if (!a.noted && (a.refused || a.cut)) {
-      a.noted = true; // пометка уходит один раз, даже если объект перезапустится до конца работы
-      await this.db.put(key, job);
-      if (a.refused) await this.say(chatId, "(дорешал не всё: пересними оставшиеся задания)");
-      if (a.cut) await this.say(chatId, a.capped ?? CUT_NOTE); // оборван лимитом: прислать остальное отдельно сейчас не выйдет, поэтому говорим про лимит
-    }
-    if (job.verified === "failed" && !a.unchecked) {
-      // человеку обещали перепроверку, а она не состоялась: говорим об этом один раз
-      a.unchecked = true;
-      await this.db.put(key, job);
-      await this.say(chatId, UNCHECKED);
-    }
-    if (job.svgs.length) {
-      job.done = undefined;
-      job.phase = "draw";
-      return await this.db.put(key, job);
+    if (job.lost && !a.nodraw) {
+      a.nodraw = true;
+      await save(); // (через save: после «стоп» удалённое задание записью не воскрешаем)
+      await this.say(chatId, `(рисунков не получилось: ${job.lost})`);
     }
     await this.finish(key, job, chatId);
     await this.sweep();
   }
 
-  // Готовый ответ -> сообщения: страницы «как в тетради» или текст.
-  // Страницы нужны там, где формулы плохо читаются в строку (математика, физика) или рисунок должен стоять внутри решения.
-  // Остальное быстрее и дешевле отправить текстом: тест и краткие ответы списком, химию и гуманитарные предметы сообщением,
-  // рисунки к ним отдельными картинками. Предмет видит модель, поэтому вид ответа называет она (служебная строка «ВИД»);
-  // без этой строки решает содержание. Не вышло снять страницы (нет браузера, кончились его бесплатные минуты): текст.
-  private async pack(job: Job, stop: AbortSignal, save: () => Promise<void>) {
-    const parts = job.parts ?? [];
-    const plain = parts.map(plainText);
-    const { look } = await this.options();
-    // краткие задания целиком видны в списке ответов: на страницы их не ставим. Кроме тех, к которым есть рисунок:
-    // без своего задания он встал бы внутрь чужого решения
-    const drawn = new Set(job.svgs.map((s) => headKey(figureLabel(s))).filter(Boolean));
-    const full = parts.filter((p) => !brief(p) || drawn.has(headOf(p)));
-    const solved = parts.some((p) => /^Ответ:/m.test(p)) || job.svgs.length > 0;
-    // на странице есть что набирать: формулы, рисунок или таблица
-    const rich = full.some((p) => /\$[^$\n]+\$/.test(p)) || job.svgs.length > 0 || full.some(tabled);
-    // Служебный ответ («Не разобрал фото. Пересними ближе.») и тест из одних кратких ответов страницей не становятся никогда.
-    // «картинкой»: страницей идёт любое решение по фото, а ответ на вопрос текстом только если в нём есть что набирать.
-    // «авто»: страницу называет модель (без её строки решает содержание), и только когда на ней есть что набирать.
-    const page = solved && full.length > 0 && (look === "pages" ? job.kind !== "text" || rich : look === "auto" && rich && (job.look ? job.look === "page" : full.some(heavy)));
-    let shots: Uint8Array[] | null = null;
-    if (page && job.shot < 2 && (this.env.BROWSER || this.env.SHOT) && Date.now() >= ((await this.db.get<number>("nobrowser")) ?? 0)) {
-      job.shot++; // попытка засчитывается заранее: если снимок уронит объект, во второй раз не пробуем
-      await save();
-      const began = Date.now();
-      try {
-        shots = await this.snap(full, job.svgs);
-      } catch (e: any) {
-        if (typeof e?.until === "number") await this.db.put("nobrowser", e.until); // бесплатные минуты браузера на сегодня кончились
-        console.log("pages:", this.hide(e?.stack ?? e));
-        await this.note(`страницы не получились, отвечаю текстом: ${this.hide(e?.message ?? e).slice(0, 140)}`);
-      }
-      // у браузера 10 бесплатных минут в сутки: сколько ушло, видно по команде «расход»
-      await chatStub(this.env, STATUS).spend({ browser: Date.now() - began }).catch((e) => console.log("spend:", this.hide(e)));
-      if (stop.aborted) throw stop.reason; // пока снимали, пришло ещё фото или «стоп»
-    }
-    if (shots?.length) {
-      const summary = card(plain);
-      const items: Out[] = summary.length > CAPTION_MAX ? compose([summary], MSG_MAX) : []; // длинный список ответов идёт отдельным сообщением перед страницами
-      for (const [i, bytes] of shots.entries()) {
-        const id = imageId();
-        await this.db.put(`img:${id}`, bytes);
-        // подпись есть у каждой страницы: у первой список ответов, у остальных номер. По подписи страницу видно в журнале шлюза.
-        items.push({ img: id, name: `reshenie-${id.slice(-8)}.${imageType(bytes) === "image/jpeg" ? "jpg" : "png"}`, caption: (i === 0 && summary.length <= CAPTION_MAX ? summary : `${i + 1} / ${shots.length}`) + stamp(job.id) });
-      }
-      job.outbox = items;
-      job.pages = shots.length;
-      job.svgs = []; // рисунки уже стоят на страницах
-    } else {
-      job.outbox = compose(plain, MSG_MAX);
-    }
+  // Готовый ответ -> сообщения. Первым список ответов, дальше каждое задание своим сообщением по порядку;
+  // рисунок стоит сразу за своим заданием и рендерится перед самой отправкой (flush).
+  private async pack(job: Job, save: () => Promise<void>) {
+    job.outbox = this.drawings(job, layout((job.parts ?? []).map(plainText), job.svgs, MSG_MAX));
     job.packed = true;
+    job.lost = 0;
     await save();
   }
 
-  // Снимки страниц. Модуль с браузером и набором формул большой: грузим его, только когда он нужен
-  private async snap(parts: string[], svgs: string[]): Promise<Uint8Array[]> {
-    const shot = await import("./shot.ts");
-    return this.env.SHOT ? shot.fakeShots(parts) : await shot.shoot(this.env.BROWSER!, shot.sheet(parts, svgs));
+  // У каждого рисунка своё имя файла и своя подпись: по ним видно в журнале шлюза, дошёл ли он
+  private drawings(job: Job, items: (string | number)[]): Out[] {
+    const total = items.filter((x) => typeof x === "number").length;
+    const tag = job.id.replace(/\W/g, "").slice(-8);
+    let n = 0;
+    return items.map((x): Out => (typeof x === "string" ? x : { svg: x, name: `risunok-${tag}-${++n}.png`, caption: `Рисунок ${n} из ${total}` + stamp(job.id) }));
+  }
+
+  // Работа прошлой версии бота: текст уже ушёл, остались рисунки. Ставим их в очередь отправки и досылаем.
+  private async redraw(key: string, job: Job, chatId: string, origin: string, stop: AbortSignal, save: () => Promise<void>) {
+    if (!job.outbox.length && job.lost === undefined) {
+      job.outbox = this.drawings(job, job.svgs.map((_s, i) => i)).slice(job.drawn);
+      job.lost = 0;
+      await save();
+    }
+    await this.flush(key, job, chatId, origin, stop);
+    if (job.lost) {
+      const n = job.lost;
+      job.lost = 0; // пометка уходит один раз, даже если объект перезапустится до конца работы
+      await save();
+      await this.say(chatId, `(рисунков не получилось: ${n})`);
+    }
+    await this.finish(key, job, chatId);
+    await this.sweep();
   }
 
   // Отправка готового ответа по одному сообщению. Шлюз отказал по существу (квота, доступ): повторять бесполезно.
   // Шлюз не ответил вовсе: сообщение могло уйти, поэтому перед повтором смотрим в его журнал исходящих.
-  private async flush(key: string, job: Job, chatId: string, origin: string, stop: AbortSignal) {
+  // texted: вызывается, когда текст ушёл весь и рисунок последнего задания тоже (в очереди пусто или остались только рисунки,
+  // которые шлюз не взял с первого раза), а также перед тем, как ждать шлюз с оставшимися рисунками
+  private async flush(key: string, job: Job, chatId: string, origin: string, stop: AbortSignal, texted?: () => Promise<void>) {
     const keep = async () => {
       if (stop.reason instanceof Stopped) throw stop.reason; // «стоп» удалил задание: не воскрешаем его записью
       await this.db.put(key, job);
@@ -1002,6 +958,35 @@ export class Chat extends DurableObject<Env> {
       if (stop.reason instanceof Stopped) throw stop.reason;
       const item = job.outbox[0];
       this.posting = key; // с этого места к работе уже нельзя добавить фото: ответ уходит
+      if (typeof item !== "string" && "svg" in item) {
+        // Рисунок ещё не отрисован. Попытку записываем заранее: если рендер уронит объект, пробуем ещё раз,
+        // а на третий раз рисунок пропускаем. После рендера элемент становится готовой картинкой из хранилища.
+        const tries = (item.tries ?? 0) + 1;
+        let ready: Out | null = null;
+        if (tries <= 2) {
+          job.outbox[0] = { ...item, tries };
+          await keep();
+          try {
+            let png = await renderPng(job.svgs[item.svg]);
+            if (png.length > 1_900_000) png = await renderPng(job.svgs[item.svg], 800);
+            const id = imageId();
+            await this.db.put(`img:${id}`, png);
+            ready = { img: id, name: item.name, caption: item.caption };
+          } catch (e) {
+            console.log("drawing:", this.hide(e));
+          }
+        }
+        if (ready) job.outbox[0] = ready;
+        else {
+          job.outbox.shift();
+          job.lost = (job.lost ?? 0) + 1;
+        }
+        await keep();
+        continue;
+      }
+      // рисунок, который в прошлый раз пропустил текст вперёд: отметка «мог уйти» хранится при нём (берём самую раннюю)
+      if (typeof item !== "string" && item.unsure) job.unsure = Math.min(job.unsure ?? Infinity, item.unsure);
+      let gone = false; // рисунок, который отправить не вышло: остальной ответ из-за него не теряем
       if (job.unsure && (await this.green.wasSent(chatId, job.unsure, typeof item === "string" ? { text: item } : { file: item.name, caption: item.caption }))) {
         await this.note("шлюз ответил с опозданием, сообщение уже в чате: повторно не шлю");
       } else {
@@ -1013,22 +998,48 @@ export class Chat extends DurableObject<Env> {
           else {
             const bytes = await this.db.get<Uint8Array>(`img:${item.img}`);
             if (bytes) await this.green.sendImage(chatId, new Uint8Array(bytes), `${origin}/?img=${this.ctx.id.toString()}${item.img}`, item.name, item.caption);
-            else console.log("страница пропала из хранилища:", item.name);
+            else (console.log("рисунок пропал из хранилища:", item.name), (gone = true));
           }
         } catch (e: any) {
           const why = String(e?.message ?? e);
-          if (permanent(e)) throw new Fatal(why);
-          job.unsure = e instanceof GreenError && e.timeout ? at : undefined;
-          await keep();
-          throw new Delivery(why);
+          // шлюз отказал по существу. Текст дальше слать бесполезно; рисунок пропускаем: следующее сообщение покажет, жив ли шлюз
+          if (permanent(e) && typeof item === "string") throw new Fatal(why);
+          if (permanent(e)) (console.log("drawing:", this.hide(why)), (gone = true));
+          else {
+            const maybe = e instanceof GreenError && e.timeout ? at : undefined;
+            // Шлюз сейчас не берёт картинку, а за ней ещё есть текст: рисунок пропускает его вперёд и уходит в конце.
+            // Так сбой одной картинки не держит остальные задания. Второй раз рисунок не переставляем: ждём шлюз.
+            if (typeof item !== "string" && !item.late && job.outbox.some((x) => typeof x === "string")) {
+              job.outbox.shift();
+              // место: сразу за последним текстом, после рисунков, отложенных раньше (так рисунки сохраняют свой порядок)
+              let to = job.outbox.findLastIndex((x) => typeof x === "string") + 1;
+              while (to < job.outbox.length && late(job.outbox[to])) to++;
+              job.outbox.splice(to, 0, { ...item, late: true, unsure: maybe });
+              job.unsure = undefined;
+              await keep();
+              await this.note(`шлюз не взял рисунок, отправлю его после текста: ${this.hide(why).slice(0, 100)}`);
+              continue;
+            }
+            job.unsure = maybe;
+            await keep();
+            // текст уже весь в чате, не уходит только рисунок: память чата и итоговые пометки его не ждут
+            if (texted && job.sent > 0 && !job.outbox.some((x) => typeof x === "string")) await texted();
+            throw new Delivery(why);
+          }
         }
       }
       job.unsure = undefined;
       job.outbox.shift();
-      job.sent++;
-      job.msgs++;
+      if (gone) job.lost = (job.lost ?? 0) + 1;
+      else {
+        job.sent++;
+        job.msgs++;
+        if (typeof item !== "string") job.drawn++;
+      }
       job.down = 0;
       await keep();
+      // текст ушёл весь, и рисунок последнего задания (он стоит сразу за ним) тоже: пометка не должна встать между ними
+      if (texted && !job.outbox.some((x) => typeof x === "string") && (!job.outbox.length || late(job.outbox[0]))) await texted();
     }
   }
 
@@ -1108,56 +1119,6 @@ export class Chat extends DurableObject<Env> {
     return content;
   }
 
-  // ---------- рисунки: SVG от Claude -> PNG -> в чат ----------
-  private async draw(key: string, job: Job, chatId: string, origin: string, save: () => Promise<void>) {
-    let failed = 0;
-    job.tries++;
-    const total = Math.min(job.svgs.length, MAX_DRAWINGS);
-    for (let i = job.drawn; i < total; i++) {
-      // если объект упал прямо на этом рисунке, даём ему ещё одну попытку и идём дальше
-      const tries = job.drawing?.i === i ? job.drawing.tries + 1 : 1;
-      job.drawing = { i, tries };
-      await save();
-      const name = `risunok-${job.id.replace(/\W/g, "").slice(-8)}-${i + 1}.png`;
-      const caption = `Рисунок ${i + 1} из ${total}` + stamp(job.id); // своя подпись у каждого рисунка: по ней видно в журнале шлюза, дошёл ли он
-      try {
-        if (tries > 2) throw new Error("рисунок дважды уронил рендер");
-        if (job.unsure && (await this.green.wasSent(chatId, job.unsure, { file: name, caption }))) {
-          await this.note("шлюз ответил с опозданием, рисунок уже в чате: повторно не шлю");
-        } else {
-          let png = await renderPng(job.svgs[i]);
-          if (png.length > 1_900_000) png = await renderPng(job.svgs[i], 800);
-          const id = imageId();
-          await this.db.put(`img:${id}`, png);
-          const at = Date.now();
-          job.unsure = at;
-          await save();
-          try {
-            await this.green.sendImage(chatId, png, `${origin}/?img=${this.ctx.id.toString()}${id}`, name, caption);
-          } catch (e: any) {
-            if (permanent(e)) throw e;
-            delete job.drawing; // шлюз не принимает: это не вина рисунка, подождём и пришлём его же
-            job.unsure = e instanceof GreenError && e.timeout ? at : undefined;
-            await save();
-            throw new Delivery(String(e?.message ?? e));
-          }
-        }
-        job.unsure = undefined;
-        job.msgs++;
-        job.down = 0;
-      } catch (e) {
-        if (e instanceof Delivery || e instanceof Stopped) throw e;
-        console.log("drawing:", this.hide(e));
-        failed++;
-      }
-      job.drawn = i + 1;
-      await save();
-    }
-    if (failed) await this.say(chatId, `(рисунков не получилось: ${failed})`);
-    await this.finish(key, job, chatId);
-    await this.sweep();
-  }
-
   // Старые рисунки удаляем понемногу: ключи идут по времени, читаем только просроченные
   private async sweep() {
     try {
@@ -1184,7 +1145,7 @@ export class Chat extends DurableObject<Env> {
     const sec = Math.round((Date.now() - (job.started ?? job.at)) / 1000);
     const photos = job.shots.length ? `, фото ${job.shots.length}${job.shots[0].size ? ` (${job.shots[0].size})` : ""}` : "";
     await this.note(
-      `${message ? "без ответа" : "решено"} за ${sec} с${photos}: сообщений ${job.msgs}, страниц ${job.pages ?? 0}, рисунков ${job.drawn}, пересчётов кодом ${job.checks}, вторая проверка: ${job.verified === "ok" ? "подтвердила" : job.verified === "fixed" ? "исправила до отправки" : job.verified === "failed" ? "не состоялась" : "не было"}, режим ${job.effort}, модель ${job.model ?? this.c.model}, токенов ${job.tokens}${job.think ? ` (размышления ${job.think})` : ""}${job.usd ? `, примерно ${money(job.usd)}` : ""}${spans(job.t)}`,
+      `${message ? "без ответа" : "решено"} за ${sec} с${photos}: сообщений ${job.msgs}, рисунков ${job.drawn}, пересчётов кодом ${job.checks}, вторая проверка: ${job.verified === "ok" ? "подтвердила" : job.verified === "fixed" ? "исправила до отправки" : job.verified === "failed" ? "не состоялась" : "не было"}, режим ${job.effort}, модель ${job.model ?? this.c.model}, токенов ${job.tokens}${job.think ? ` (размышления ${job.think})` : ""}${job.usd ? `, примерно ${money(job.usd)}` : ""}${spans(job.t)}`,
     );
   }
 
@@ -1339,7 +1300,7 @@ export class Chat extends DurableObject<Env> {
         if (chk.phase === "check") {
           const a = await ask(this.c, {
             messages: [...before, { role: "user", content: [...question, { type: "text", text: `Решение, которое нужно проверить:\n\n${body}` }] }],
-            effort: job.effort, fast, until, stop, system: checkPromptFor(job.style), model: this.c.checkModel, spent,
+            effort: job.effort, fast, until, stop, system: CHECK_PROMPT, model: this.c.checkModel, spent,
           });
           // вердикт ищем во всём ходе: проверяющий пересчитывает кодом, и итоговая строка стоит после заметок со своими «Ответ:»
           const all = a.all ?? a.text;
@@ -1361,8 +1322,8 @@ export class Chat extends DurableObject<Env> {
           continue;
         }
         const a = await ask(this.c, {
-          messages: [...before, { role: "user", content: question }, { role: "assistant", content: lookLine(job.look) + body }, { role: "user", content: judgeText(chk.issues ?? "") }],
-          effort: job.effort, fast, until, stop, system: promptFor(job.style), spent,
+          messages: [...before, { role: "user", content: question }, { role: "assistant", content: body }, { role: "user", content: judgeText(chk.issues ?? "") }],
+          effort: job.effort, fast, until, stop, spent,
         });
         job.checks += a.checks;
         const r = judgeReply(a, body);
@@ -1374,7 +1335,7 @@ export class Chat extends DurableObject<Env> {
           if (merged.lost.length) throw new Busy(`исправление не удалось поставить на место: ${merged.lost.join(", ")}`);
           if (merged.changed.length) {
             job.parts = merged.parts;
-            job.svgs = merged.svgs.slice(0, MAX_DRAWINGS);
+            job.svgs = merged.svgs.slice(-MAX_DRAWINGS); // рисунки исправления стоят в конце: при переполнении остаются они
             job.body = merged.parts.join("\n\n");
             done.empty = false;
             return await close("fixed", `вторая проверка нашла ошибку, ответ исправлен до отправки: ${merged.changed.join(", ")}`);
@@ -1401,12 +1362,12 @@ export class Chat extends DurableObject<Env> {
   }
 
   // ---------- служебный объект: расходы, дневной лимит, доступ ----------
-  async spend(d: { usd?: number; tokens?: number; requests?: number; browser?: number; unpriced?: number }): Promise<void> {
+  async spend(d: { usd?: number; tokens?: number; requests?: number; unpriced?: number }): Promise<void> {
     const key = `spend:${day(Date.now())}`;
     const cur = await this.db.get<Day>(key);
-    const base = cur ?? { usd: 0, tokens: 0, n: 0, browser: 0 };
+    const base = cur ?? { usd: 0, tokens: 0, n: 0 };
     const unpriced = (base.unpriced ?? 0) + (d.unpriced ?? 0);
-    await this.db.put<Day>(key, { usd: base.usd + (d.usd ?? 0), tokens: base.tokens + (d.tokens ?? 0), n: base.n + (d.requests ?? 0), browser: base.browser + (d.browser ?? 0), ...(unpriced ? { unpriced } : {}) });
+    await this.db.put<Day>(key, { usd: base.usd + (d.usd ?? 0), tokens: base.tokens + (d.tokens ?? 0), n: base.n + (d.requests ?? 0), ...(unpriced ? { unpriced } : {}) });
     if (!cur) {
       // первая запись за сутки: заодно убираем то, что старше срока хранения
       const old = await this.db.list({ prefix: "spend:", end: `spend:${day(Date.now() - SPEND_DAYS * 86_400_000)}`, limit: 64 });
@@ -1451,7 +1412,6 @@ export class Chat extends DurableObject<Env> {
       `вчера: ${money(at(1)?.usd ?? 0)}`,
       `за 7 дней: ${money(sum(7))}`,
       `за 30 дней: ${money(sum(30))}`,
-      `Браузер для страниц сегодня: ${Math.round((today?.browser ?? 0) / 1000)} с из 600 бесплатных`,
       `Дневной лимит: ${g.cap === null ? "не задан" : money(g.cap)} (команды: лимит 3, лимит выкл)`,
       `Доступ: ${g.anyone ? "полный, бот отвечает любому номеру, настройки меняет любой номер" : g.closed ? "закрыт, бот отвечает только тебе" : "открыт, бот отвечает всем, настройки меняешь только ты"} (команды: доступ полный, доступ открыть, доступ закрыть)`,
       `Вторая проверка: ${g.check ? `вкл, модель ${this.c.checkModel}` : "выкл"} (команды: проверка вкл, проверка выкл)`,
@@ -1491,18 +1451,6 @@ export class Chat extends DurableObject<Env> {
       done = { state: "failed", at: Date.now(), tries: 1, error: this.hide(e).slice(0, 120) };
     }
     await this.db.put<SelfTest>("selftest", done);
-    // Снимок страницы настоящим браузером. От него вебхук не зависит: без браузера бот отвечает текстом.
-    if (done.state !== "ok" || !this.c.pages) return;
-    let pages: string;
-    try {
-      if (!this.env.BROWSER && !this.env.SHOT) throw new Error("браузер Cloudflare не подключён к воркеру");
-      const shots = await this.snap(SAMPLE_PARTS, [SAMPLE_SVG]);
-      pages = shots.length && shots[0].length > 100 ? "ok" : "пустой снимок";
-    } catch (e: any) {
-      console.log("selftest pages:", this.hide(e));
-      pages = this.hide(e?.message ?? e).slice(0, 140);
-    }
-    await this.db.put<SelfTest>("selftest", { ...done, pages });
   }
 
   // priv: страницу открыли по личной ссылке из ответа на «ping», можно показать журнал событий

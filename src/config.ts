@@ -3,9 +3,6 @@ import type { Chat } from "./chat.ts";
 
 export interface Env {
   CHAT: DurableObjectNamespace<Chat>;
-  BROWSER?: Fetcher; // браузер Cloudflare: снимает страницу с решением
-  PAGES?: string; // PAGES=0: всегда отвечать текстом, без картинок-страниц
-  SHOT?: string; // только для локальных тестов: mock вместо настоящего браузера
   ANTHROPIC_API_KEY?: string;
   GREEN_URL?: string;
   GREEN_ID?: string;
@@ -48,7 +45,6 @@ export interface Cfg {
   autoMax: number;
   region: string;
   owners: string[];
-  pages: boolean;
   missing: string[];
 }
 
@@ -73,7 +69,6 @@ export function config(env: Env): Cfg {
     autoMax: Number.isFinite(autoMax) && autoMax >= 0 ? Math.min(autoMax, 20) : 5,
     region: v("REGION", "eu").toLowerCase(),
     owners: v("OWNER").split(/[,;\s]+/).filter(Boolean),
-    pages: v("PAGES") !== "0",
     missing: (["ANTHROPIC_API_KEY", "GREEN_URL", "GREEN_ID", "GREEN_TOKEN"] as const).filter((k) => !v(k)),
   };
 }

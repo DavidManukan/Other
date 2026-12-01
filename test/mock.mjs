@@ -6,7 +6,8 @@ export const claude = []; // тела запросов к «Claude»
 export const counted = []; // тела запросов на бесплатный подсчёт токенов
 export const settings = { webhookUrl: "", incomingWebhook: "no" };
 // тест может «сломать» шлюз: загрузку файлов, отправку в чат, ответ на отправку (сообщение ушло, а ответа нет), выдачу фото
-export const flags = { uploadBroken: false, uploadHang: "", sendDown: "", send466: "", sendHang: "", photoDown: 0, noFable: false };
+// imageDown: шлюз не берёт картинки этого чата ни загрузкой, ни по ссылке, а текст берёт
+export const flags = { uploadBroken: false, uploadHang: "", imageDown: "", sendDown: "", send466: "", sendHang: "", photoDown: 0, noFable: false };
 // Большое фото (2,5 МБ): проверяем, что оно без потерь переживает хранение по частям
 export const BIG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(Uint8Array.from({ length: 2_500_000 }, (_, i) => (i * 31 + (i >> 8)) & 255))]);
 const counters = new Map();
@@ -168,14 +169,11 @@ function anthropic(req, res, body) {
     return setTimeout(() => res.destroy(), 200);
   }
   if (scenario === "S_DROP") return send("половина решена\nОтвет: 20");
-  if (scenario === "S_TEX") return send("№1\nДано:\n$AB = 6$ см\nНайти: $x$\nРешение:\n$x^2 = \\dfrac{9}{4}$ | $\\cdot 4$\n$x = \\pm \\dfrac{3}{2}$\nОтвет: $x = \\pm \\dfrac{3}{2}$.\n@@@\n№2\nH2SO4 и $v_0 = 5$ м/с\nОтвет: $\\sqrt{34}$ см\n@@@\n№3\nМетод интервалов.\nОтвет: $x \\in (2; 4]$\n@@@\n" + SVG);
-  // вид ответа называет модель: страница, текст с рисунком, тест из одних ответов, таблица
-  if (scenario === "S_LOOKP") return send("ВИД: страница\n№1\nРешение:\n$x^2 = \\dfrac{9}{4}$ | $\\cdot 4$\n$x = \\pm \\dfrac{3}{2}$\nОтвет: $x = \\pm \\dfrac{3}{2}$.\n@@@\n" + SVG);
-  if (scenario === "S_LOOKT") return send("ВИД: текст\n№1\nДано:\nm(BaCl2) = 20,8 г\nРешение:\nn(BaCl2) = $\\dfrac{20{,}8}{208} = 0{,}1$ моль\nОтвет: 23,3 г\n@@@\n" + SVG);
+  if (scenario === "S_TEX") return send("№1\nДано:\n$AB = 6$ см\nНайти: $x$\nРешение:\n$x^2 = \\dfrac{9}{4}$ | $\\cdot 4$\n$x - 1 = 2 \\cdot 3$\n$x = \\pm \\dfrac{3}{2}$\nОтвет: $x = \\pm \\dfrac{3}{2}$.\n@@@\n№2\nH2SO4 и $v_0 = 5$ м/с\nОтвет: $\\sqrt{34}$ см\n@@@\n№3\nМетод интервалов.\nОтвет: $x \\in (2; 4]$\n@@@\n" + SVG);
+  // химия с рисунком; тест из одних ответов и таблица (со служебной строкой «ВИД», которую модель могла написать по старой памяти)
+  if (scenario === "S_CHEM") return send("№1\nДано:\nm(BaCl2) = 20,8 г\nРешение:\nn(BaCl2) = $\\dfrac{20{,}8}{208} = 0{,}1$ моль\nОтвет: 23,3 г\n@@@\n" + SVG);
   if (scenario === "S_QUIZ") return send("ВИД: страница\n№1\nОтвет: Б) 12\n@@@\n№2\nОтвет: $x \\in (2; 5]$\n@@@\n№3\nОтвет: 3214");
   if (scenario === "S_TBL") return send("ВИД: текст\n№1\nТаблица истинности:\n| A | B | F |\n| --- | --- | --- |\n| 0 | 1 | 1 |\n| 1 | 1 | 0 |\nОтвет: F = 1 в одной строке");
-  if (scenario === "S_NOSHOT") return send("№1\nSHOT_FAIL\n$x^2 = 9$\nОтвет: $3$\n@@@\n" + SVG);
-  if (scenario === "S_SHOTQ") return send("№1\nSHOT_QUOTA\nОтвет: $\\dfrac{1}{2}$");
   if (scenario === "S_NOTES") return send("Проверю вычисления в песочнице.", { blocks: CHECK, after: "№1\nОтвет: 31" });
   if (scenario === "S_AFTER") return send("№1\nx = 4\nОтвет: 4\n@@@\n№2\nОтвет: 7", { blocks: CHECK, after: "Проверка подтвердила оба ответа." });
   if (scenario === "S_FALLBACK") return send("№1\nОтвет: 4\n@@@\n№2\nРеакция идёт ", { blocks: [{ type: "fallback", from: "claude-fable-5-2", to: "claude-opus-5-5" }], after: "с выделением газа.\nОтвет: 22,4 л" });
@@ -208,6 +206,7 @@ function green(req, res, method, body) {
     return json({ idMessage: "OUT" + calls.length });
   }
   if (method === "sendFileByUrl") {
+    if (flags.imageDown && body.chatId.startsWith(flags.imageDown)) return (res.writeHead(503), res.end("media is down"));
     // как настоящий шлюз: сам забирает картинку по ссылке
     return fetch(body.urlFile).then(async (r) => {
       const b = Buffer.from(await r.arrayBuffer());
@@ -227,11 +226,12 @@ function green(req, res, method, body) {
 async function upload(req, res, bytes) {
   if (flags.uploadBroken) return (res.writeHead(500), res.end("upload is down"));
   const form = await new Response(bytes, { headers: { "content-type": req.headers["content-type"] } }).formData();
+  if (flags.imageDown && String(form.get("chatId")).startsWith(flags.imageDown)) return (res.writeHead(503), res.end("media is down"));
   const file = form.get("file");
   const b = Buffer.from(await file.arrayBuffer());
   calls.push({ method: "sendFileByUpload", at: Date.now(), chatId: form.get("chatId"), fileName: form.get("fileName"), caption: form.get("caption") ?? undefined, type: file.type, png: b.subarray(0, 4).toString("hex") === "89504e47", bytes: b.length, body: b });
   // шлюз принял файл, но связь оборвалась раньше ответа
-  if (flags.uploadHang && String(form.get("chatId")).startsWith(flags.uploadHang) && String(form.get("caption") ?? "").replace(/[\u200B\u200C\u2060]/g, "") === "2 / 2") return (flags.uploadHang = ""), res.destroy();
+  if (flags.uploadHang && String(form.get("chatId")).startsWith(flags.uploadHang) && String(form.get("caption") ?? "").replace(/[\u200B\u200C\u2060]/g, "").startsWith("Рисунок 1 из")) return (flags.uploadHang = ""), res.destroy();
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ idMessage: "OUT" + calls.length, urlFile: "https://example.invalid/file.png" }));
 }

@@ -16,11 +16,7 @@
     "code_update_strategy": { "mode": "deferred", "max_delay": 3600 }
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Chat"] }],
-  // Браузер Cloudflare: снимает страницу с решением, человеку приходит картинка «как в тетради»
-  "browser": { "binding": "BROWSER" },
-  "rules": [
-    { "type": "Data", "globs": ["**/*.ttf", "**/*.woff2"], "fallthrough": true },
-    { "type": "Text", "globs": ["**/*.css"], "fallthrough": true }
-  ],
+  // Шрифт для рисунков (чертежи и графики рендерятся в PNG прямо в воркере)
+  "rules": [{ "type": "Data", "globs": ["**/*.ttf"], "fallthrough": true }],
   "observability": { "enabled": true }
 }

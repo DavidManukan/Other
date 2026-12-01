@@ -5,10 +5,9 @@ import Anthropic from "@anthropic-ai/sdk";
 import { Busy, Fatal, activeModel, allText, answerText, claudeProblem, tasks, thinkGuess, unavailable } from "../src/claude.ts";
 import { config, hider, hookKey, logKey, lower, publicOrigin } from "../src/config.ts";
 import { Green, GreenError, permanent } from "../src/green.ts";
-import { assign, chunks, figureLabel, inline, pageHtml, taskHtml, tex } from "../src/page.ts";
 import { fixSvg } from "../src/svg.ts";
 import { mathSpans, plainMath, texToPlain } from "../src/tex.ts";
-import { RULE, card, compose, plainText, prettyMath, seam, splitAnswer, tidy } from "../src/text.ts";
+import { card, compose, figureLabel, layout, ownerOf, plainText, prettyMath, seam, splitAnswer, stars, tidy } from "../src/text.ts";
 import { base64, fingerprint, imageSize, imageType, sameSecret } from "../src/util.ts";
 
 test("степени и индексы: то, что модель написала через ^ и _, становится маленькими цифрами", () => {
@@ -69,12 +68,92 @@ test("готовый ответ делится на задания по отде
   assert.deepEqual(tasks("   "), []);
 });
 
-test("одно сообщение: сверху список ответов, ниже задания через черту", () => {
+test("первым сообщением список ответов, дальше каждое задание своим сообщением", () => {
   const one = compose(["№1\nx = 2\nОтвет: 2."], 1000);
   assert.deepEqual(one, ["№1\nx = 2\nОтвет: 2."]); // одно задание: список ответов не нужен
-  const two = compose(["Вариант 1 · №1\nрешение\nОтвет: а) 4; б) −1", "Вариант 1 · №2\nдоказательство\nч.т.д."], 1000);
-  assert.equal(two.length, 1);
-  assert.equal(two[0], `✅ Ответы\nВариант 1 · №1: а) 4; б) −1\nВариант 1 · №2: см. решение\n${RULE}\nВариант 1 · №1\nрешение\nОтвет: а) 4; б) −1\n${RULE}\nВариант 1 · №2\nдоказательство\nч.т.д.`);
+  const two = compose(["Вариант 1 · №1\nрешение\nОтвет: а) 4; б) -1", "Вариант 1 · №2\nдоказательство\nч.т.д."], 1000);
+  assert.deepEqual(two, ["✅ Ответы\nВариант 1 · №1: а) 4; б) -1\nВариант 1 · №2: см. решение", "Вариант 1 · №1\nрешение\nОтвет: а) 4; б) -1", "Вариант 1 · №2\nдоказательство\nч.т.д."]);
+  // черты между заданиями и номеров вида «(1/3)» в сообщениях нет
+  assert.ok(two.every((m) => !m.includes("———") && !/^\(\d+\/\d+\)/.test(m)));
+});
+
+test("рисунок идёт сразу за своим заданием; без подписи или с чужим номером в конце", () => {
+  const svg = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><text x="1" y="1">${label}</text><line x1="0" y1="0" x2="1" y2="1"/></svg>`;
+  const parts = ["Вариант 1 · №1\nрешение\nОтвет: 1", "Вариант 1 · №2\nрешение\nОтвет: 2", "Вариант 2 · №1\nрешение\nОтвет: 3"];
+  assert.equal(figureLabel(svg("Вариант 2 · №1")), "Вариант 2 · №1");
+  assert.equal(ownerOf(svg("Вариант 2 · №1"), parts), 2);
+  assert.equal(ownerOf(svg("№2"), parts), 1); // номер без варианта подходит, когда задание с таким номером одно
+  assert.equal(ownerOf(svg("№1"), parts), -1); // а тут подходят два задания: наугад не ставим
+  assert.equal(ownerOf(svg("A"), parts), -1);
+  // раскладка: число это номер рисунка в списке, он стоит сразу за сообщением своего задания
+  const svgs = [svg("Вариант 2 · №1"), svg("№2"), svg("A")];
+  const out = layout(parts, svgs, 1000);
+  assert.deepEqual(out.map((x) => (typeof x === "number" ? x : x.split("\n")[0])), ["✅ Ответы", "Вариант 1 · №1", "Вариант 1 · №2", 1, "Вариант 2 · №1", 0, 2]);
+  // единственное задание: все рисунки его; краткое задание с рисунком идёт своим сообщением, иначе рисунок встал бы под чужое решение
+  assert.deepEqual(layout(["№1\nрешение\nОтвет: 1"], [svg("нет подписи"), svg("№5")], 1000), ["№1\nрешение\nОтвет: 1", 0, 1]);
+  assert.deepEqual(layout(["№1\nОтвет: 1", "№2\nрешение\nОтвет: 2"], [svg("№1")], 1000), ["✅ Ответы\n№1: 1\n№2: 2", "№1\nОтвет: 1", 0, "№2\nрешение\nОтвет: 2"]);
+  // без рисунка краткое задание остаётся только в списке
+  assert.deepEqual(layout(["№1\nОтвет: 1", "№2\nрешение\nОтвет: 2"], [svg("№2")], 1000), ["✅ Ответы\n№1: 1\n№2: 2", "№2\nрешение\nОтвет: 2", 0]);
+  // ответа нет, а рисунок есть: он уходит один
+  assert.deepEqual(layout([], [svg("№1")], 1000), [0]);
+  // compose это та же раскладка без рисунков
+  assert.deepEqual(compose(parts, 1000), out.filter((x) => typeof x === "string"));
+});
+
+test("знаки с клавиатуры: умножение звёздочкой, минус дефисом; заголовок и код не меняются", () => {
+  assert.equal(plainText("№1\n$F = m \\cdot a$\n$S = 2 \\cdot 3 - 1$\nОтвет: $-5$"), "№1\nF = m*a\nS = 2*3 - 1\nОтвет: -5");
+  assert.equal(plainText("M(BaCl₂) = 137 + 2 · 35,5 = 208"), "M(BaCl₂) = 137 + 2*35,5 = 208");
+  assert.equal(plainText("x − 3 = −5, 128×256 пикселей, 12 ÷ 4"), "x - 3 = -5, 128*256 пикселей, 12/4");
+  assert.equal(plainText("$x^2 = \\dfrac94$ | $\\cdot 4$"), "x² = 9/4 | *4"); // пометка справа остаётся отдельно от черты
+  assert.equal(plainText("$\\sqrt{2}x + \\sqrt{3}\\sin x$"), "√2*x + √3*sin x");
+  assert.equal(plainText("$\\dfrac{24\\,576}{4096} = 6$"), "(24 576)/4096 = 6");
+  // точка в заголовке это разделитель, а знак × между родителями не умножение
+  assert.equal(plainText("Вариант 1 · №3\n2 · 2 = 4\nОтвет: 4"), "Вариант 1 · №3\n2*2 = 4\nОтвет: 4");
+  assert.equal(plainText("P: ♀Aa × ♂aa"), "P: ♀Aa × ♂aa");
+  // код программы и код в `…` не трогаем
+  assert.equal(plainText("```\nprint(a − b, a · b)\n```"), "```\nprint(a − b, a · b)\n```");
+  assert.equal(plainText("Команда `a · b` и число 2 · 3"), "Команда `a · b` и число 2*3");
+  // WhatsApp выделил бы жирным текст между двумя звёздочками: такую строку пишем с пробелами
+  assert.equal(stars("(a + b)*c*(d + e)"), "(a + b) * c * (d + e)");
+  assert.equal(stars("| *(x - 2)*(x + 2)"), "| * (x - 2) * (x + 2)");
+  assert.equal(stars("x²*y*√3"), "x² * y * √3");
+  // степень: десятичный показатель не разрывается, составной в скобках остаётся как написан, число и буква становятся значками
+  assert.equal(plainText("5^0,36*25^0,32 = 5^(0,36 + 0,64) = 5^1"), "5^0,36*25^0,32 = 5^(0,36 + 0,64) = 5¹");
+  assert.equal(plainText("2^(n + 1), e^(-x), 10^(-3), x^(n), x^2, 10^-3, x^(1/3)"), "2^(n + 1), e^(-x), 10⁻³, xⁿ, x², 10⁻³, x^(1/3)");
+  // показатель, за которым сразу буква, не трогаем: «3²x» читалось бы как 9x; заряды ионов и степени окисления значками
+  assert.equal(plainText("3^2x = 81, 5^2x - 6*5^x + 5 = 0, (-1)^2n = 1"), "3^2x = 81, 5^2x - 6*5ˣ + 5 = 0, (-1)^2n = 1");
+  assert.equal(plainText("x^2+1 и a^2+b^2 и x^2-y"), "x²+1 и a²+b² и x²-y");
+  // плюс и минус после степени это обычные действия, а не заряд иона: заряд бывает только после химического символа
+  assert.equal(plainText("x^2-√3, a^2+√2 = 4, x^2+|x| = 6, x^2- 4 = 0, 10^-3 - 5"), "x²-√3, a²+√2 = 4, x²+|x| = 6, x²- 4 = 0, 10⁻³ - 5");
+  assert.equal(plainText("Cu^2+ + 2e = Cu^0, 2H^+ + 2e = H2, NH4^+, SO4^2-, Fe^3+"), "Cu²⁺ + 2e = Cu⁰, 2H⁺ + 2e = H₂, NH₄⁺, SO₄²⁻, Fe³⁺");
+  assert.equal(plainText("S^(-2) - 8e = S^(+6); Fe^0 - 2e = Fe^+2 | 2; MnO4^- + 8H^+ + 5e = Mn^2+ + 4H2O"), "S⁻² - 8e = S⁺⁶; Fe⁰ - 2e = Fe⁺² | 2; MnO₄⁻ + 8H⁺ + 5e = Mn²⁺ + 4H₂O");
+  // системы счисления: основание индексом, цифра в шестнадцатеричном числе индексом не становится
+  assert.equal(plainText("101_2 + 11_2 = 1000_2 и 3F_16 = 63_10"), "101₂ + 11₂ = 1000₂ и 3F₁₆ = 63₁₀");
+  assert.equal(plainText("Ответ: 1011_2, 13_8.\nA1_16 и 1A2_16, но 1_000"), "Ответ: 1011₂, 13₈.\nA1₁₆ и 1A2₁₆, но 1_000");
+  assert.equal(plainText("числа 1A2 и 3B4 в шестнадцатеричной системе: 2B5 = 2*16^2 + 11*16 + 5, F1 = 241"), "числа 1A2 и 3B4 в шестнадцатеричной системе: 2B5 = 2*16² + 11*16 + 5, F1 = 241");
+  // строка с минусом и пробелом в начале стала бы пунктом списка: в строке-соотношении минус слитно,
+  // а настоящий список («- m = 2 кг», «- 2 корня») остаётся списком, иначе у величины появился бы минус
+  assert.equal(plainText("− (a + b) = c\n- 5x = 10\n- пункт списка"), "-(a + b) = c\n-5x = 10\n- пункт списка");
+  assert.equal(plainText("Дано:\n- m = 2 кг\n- v = 3 м/с\n- 30% учеников\n- 2 корня"), "Дано:\n- m = 2 кг\n- v = 3 м/с\n- 30% учеников\n- 2 корня");
+  assert.equal(plainText("- 2 км = 2000 м\n- 30% = 0,3\n- 1) 2x = 4"), "- 2 км = 2000 м\n- 30% = 0,3\n- 1) 2x = 4");
+  // степень двумя звёздочками в строке кода не раздвигается; звёздочки вокруг одной буквы это умножение, а не выделение
+  // (одна степень остаётся как написана; там, где WhatsApp мог бы выделить текст между звёздочками двух степеней, «**» раздвигается целиком)
+  assert.equal(plainText(splitAnswer("a**2 = 16, a*b").text), "a**2 = 16, a*b");
+  assert.equal(plainText(splitAnswer("a**2 + b**2 = c**2").text), "a ** 2 + b ** 2 = c ** 2");
+  assert.equal(plainText(splitAnswer("2 *a* 3 и (x) *y* (z)").text), "2 * a * 3 и (x) * y * (z)");
+  assert.equal(plainText(splitAnswer("*Ответ: x = 5*\n*Вариант 1*\nЗдесь *катет* равен 3").text), "Ответ: x = 5\nВариант 1\nЗдесь катет равен 3");
+  assert.equal(plainText(splitAnswer("*Present Simple*\n*Note:* use past\n*Внимание!* Не путай").text), "Present Simple\nNote: use past\nВнимание! Не путай");
+  // знак × между генотипами это скрещивание, между числами умножение; точка в кристаллогидрате не умножение
+  assert.equal(plainText("P: AA × aa\n2 × (3 + 1)\nCuSO₄·5H₂O"), "P: AA × aa\n2*(3 + 1)\nCuSO₄·5H₂O");
+  // выделение одной звёздочкой вокруг слова снимается; звёздочка в начале строки остаётся слитной; код в `…` не раздвигается
+  assert.equal(plainText(splitAnswer("*Дано:* m = 2 кг").text), "Дано: m = 2 кг");
+  assert.equal(stars("*(x - 2)*(x + 3) = 0"), "*(x - 2) * (x + 3) = 0");
+  assert.equal(stars("В Python `x**2`, а (a)*b*(c)"), "В Python `x**2`, а (a) * b * (c)");
+  assert.equal(card(["№1\nЕсли в условии 28:\nОтвет: (a)*b\nЕсли в условии 29:\nОтвет: c*(d)", "№2\nОтвет: 1"]), "✅ Ответы\n№1: при 28: (a) * b; при 29: c * (d)\n№2: 1");
+  // жирный шрифт Markdown снимается, степень двумя звёздочками в строке кода остаётся
+  assert.equal(splitAnswer("**Решение:** считаем\nИтог: **12** см").text, "Решение: считаем\nИтог: 12 см");
+  assert.equal(splitAnswer("Проверка: a**2 + b**2 == c**2, а также 2**10 и (x)**2 + (y)**2").text, "Проверка: a**2 + b**2 == c**2, а также 2**10 и (x)**2 + (y)**2");
+  for (const safe of ["F = m*a", "Q = c*m*(t₂ - t₁)", "x*(x + 2) - 7*(x - 2) = 8", "V = (1/3)*π*R²*h", "E = m*v²/2", "(x - 2)*(x + 3) = 0", "=A1*B2", "2*a*√3"]) assert.equal(stars(safe), safe, safe);
 });
 
 test("список ответов: все строки «Ответ:» задания, ответ со следующей строки, заголовок по номеру", () => {
@@ -118,12 +197,13 @@ test("оборванный ответ обрезается до целой ст�
   assert.equal(seam("одна недописанная строка"), "");
 });
 
-test("слишком длинный ответ делится по границам заданий, длинное задание по строкам", () => {
+test("каждое задание идёт своим сообщением, длинное задание делится по строкам", () => {
   const parts = Array.from({ length: 6 }, (_, i) => `№${i + 1}\n${"строка\n".repeat(20)}Ответ: ${i}`);
   const msgs = compose(parts, 400);
   assert.ok(msgs.length > 1);
   assert.ok(msgs.every((m) => m.length <= 420), String(msgs.map((m) => m.length)));
-  assert.match(msgs[0], /^\(1\/\d+\)\n✅ Ответы/);
+  assert.match(msgs[0], /^✅ Ответы\n№1: 0\n/);
+  assert.ok(msgs.every((m) => !/^\(\d+\/\d+\)/.test(m)));
   for (let i = 0; i < 6; i++) assert.equal(msgs.join("\n").split(`Ответ: ${i}`).length, 2); // каждое решение ровно один раз (в списке ответов слова «Ответ:» нет)
   const long = compose([`№1\n${"очень длинная строка решения\n".repeat(60)}Ответ: 1`], 500);
   assert.ok(long.length > 2 && long.every((m) => m.length <= 520));
@@ -206,57 +286,6 @@ test("формулы LaTeX переводятся в обычный текст �
   assert.deepEqual(mathSpans("a $b$ c").map((s) => s.math), [false, true, false]);
   // числа в другой системе счисления после перевода формулы не принимаются за химическую формулу
   assert.equal(plainText("Ответ: $1A2_{16}$ и $a1_{16}$, H2SO4"), "Ответ: 1A2₁₆ и a1₁₆, H₂SO₄");
-});
-
-test("страница решения: формулы набраны, «Дано» блоком, пометки справа, ответ в рамке", () => {
-  const html = taskHtml("№2\nДано:\n$AB = 6$ см\nНайти: $SO$\nРешение:\n$x^2 = 4$ | $\\cdot 2$\n|x − 1| = 3\nОтвет: $\\dfrac{4}{3}$.", []);
-  assert.match(html, /<section class="task" data-title="№2"><h2 class="b">№2<\/h2>/);
-  // единица после формулы склеена с ней: «6 см» не разорвётся по строкам
-  assert.match(html, /<div class="b given"><div class="lbl">Дано:<\/div><div><span class="glue"><span class="f"><span class="fx"><span class="katex">.*<\/span>\u00a0см<\/span><\/div>/);
-  assert.match(html, /<div class="find"><span class="lbl">Найти:<\/span> <span class="f"><span class="fx"><span class="katex">/);
-  assert.match(html, /<div class="b lbl">Решение:<\/div>/);
-  assert.match(html, /<div class="b row"><div class="main"><span class="f"><span class="fx"><span class="katex">.*<div class="note"><span class="f"><span class="fx"><span class="katex">/);
-  assert.match(html, /<div class="b line">\|x − 1\| = 3<\/div>/); // модуль это не пометка
-  assert.match(html, /<div class="b ans"><span class="lbl">Ответ:<\/span> <span class="glue"><span class="f"><span class="fx"><span class="katex">.*mfrac.*<\/span>\.<\/span><\/div>/);
-  // цепочка равенств делится на куски по знакам верхнего уровня: на странице она переносится перед знаком, а не посреди скобки
-  assert.deepEqual(chunks("S = \\dfrac{a = b}{2} = \\left(x = 1\\right) \\le 54"), ["S ", "= \\dfrac{a = b}{2} ", "= \\left(x = 1\\right) ", "\\le 54"]);
-  assert.deepEqual(chunks("P(X = 2) = 0{,}3"), ["P(X = 2) ", "= 0{,}3"]); // внутри скобок не режем
-  assert.deepEqual(chunks("a \\not= b"), ["a \\not= b"]); // перечёркнутый знак не отрывается от черты
-  assert.deepEqual(chunks("x := 5"), ["x := 5"]);
-  assert.equal(inline("$30(x-2) = 8(x^2-4)$").split('<span class="fx">').length - 1, 2);
-  // ответ, перенесённый на вторую строку, целиком попадает в рамку; рисунок задания без «Дано» стоит перед ответом
-  const two = taskHtml("№1\nрешение\nОтвет: 1380 год, войско возглавлял\nДмитрий Донской.", [{ svg: '<svg xmlns="x" viewBox="0 0 8 8"><text>№1</text></svg>', own: true }]);
-  assert.match(two, /class="b fig">.*<div class="b ans"><span class="lbl">Ответ:<\/span> 1380 год, войско возглавлял Дмитрий Донской\.<\/div><\/section>$/);
-  // строка таблицы с несколькими чертами это не пометка; запись электронного баланса с одной чертой остаётся пометкой
-  assert.match(taskHtml("№1\nx | y | F\n0 | 1 | 1\nОтвет: 1", []), /<div class="b line">x \| y \| F<\/div><div class="b line">0 \| 1 \| 1<\/div>/);
-  assert.match(taskHtml("№1\nMn⁺⁷ + 5e⁻ → Mn⁺² | 2\nОтвет: 1", []), /<div class="main">Mn⁺⁷ \+ 5e⁻ → Mn⁺²<\/div><div class="note">2<\/div>/);
-  // «Найти:» отдельной строкой: искомое не попадает в данные; решение без строки «Решение:» не попадает в блок «Дано»
-  const bare = taskHtml("№3\nДано:\n$m = 1$ кг\nНайти:\n$F$ — ?\nОбоснование:\nтело точка\n$F = ma$ | закон\nОтвет: 1", []);
-  assert.match(bare, /Дано:<\/div><div><span class="glue"><span class="f"><span class="fx">[^]*?<\/div><div class="find"><span class="lbl">Найти:<\/span> <span class="f"><span class="fx">[^]*? — \?<\/div><\/div><div class="b lbl">Обоснование:<\/div><div class="b line">тело точка<\/div><div class="b row">/);
-  const noLabel = taskHtml("№3\nДано: $v = 2$\nНайти: $t$\nРешение.\n$t = 1$ | делим\nОтвет: 1", []);
-  assert.match(noLabel, /<\/div><\/div><div class="b line">Решение\.<\/div><div class="b row">/);
-  // формула с опечаткой показывается текстом, страница не ломается; разметка из текста не исполняется
-  assert.match(inline("$\\frac{1}{$ и <b>x</b>"), /class="raw".*&lt;b&gt;x&lt;\/b&gt;/);
-});
-
-test("рисунок попадает в своё задание по номеру в углу и чистится от всего лишнего", () => {
-  const pic = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500"><rect width="800" height="500" fill="#000"/><text x="40" y="50" fill="#fff" font-size="34">${label}</text><script>alert(1)</script><image href="https://x/y.png"/><line stroke="#fff" onclick="x()"/></svg>`;
-  assert.equal(figureLabel(pic("Вариант 1 · №2")), "Вариант 1 · №2");
-  const parts = ["Вариант 1 · №1\nОтвет: 1", "Вариант 1 · №2\nДано:\n$a = 1$\nРешение:\nтекст\nОтвет: 2", "№7\nОтвет: 3"];
-  const figs = assign(parts, [pic("Вариант 1 · №2"), pic("№7"), pic("нет такого")]);
-  assert.deepEqual(figs.map((f) => f.length), [0, 1, 2]); // рисунок без пары уходит к последнему заданию
-  const html = taskHtml(parts[1], figs[1]);
-  assert.ok(html.indexOf('class="b fig"') > html.indexOf('class="b given"') && html.indexOf('class="b fig"') < html.indexOf("Решение:")); // чертёж сразу под «Дано»
-  assert.ok(!/script|onclick|<image|https:\/\/x/.test(html));
-  assert.ok(!html.includes(">Вариант 1 · №2</text>")); // номер в углу своего рисунка на странице не повторяется
-  // подпись деления оси «1» не принимается за заголовок «№1»; две работы со своим №1 получают каждая свой рисунок
-  assert.deepEqual(assign(["№1\nОтвет: 4", "№2\nграфик"], [pic("1")]).map((f) => f.map((x) => x.own)), [[], [false]]);
-  assert.deepEqual(assign(["Геометрия · №1\nОтвет: 1", "Физика · №1\nОтвет: 2"], [pic("Геометрия · №1"), pic("Физика · №1")]).map((f) => f.length), [1, 1]);
-  assert.deepEqual(assign(["Геометрия\n№1\nОтвет: 1", "Физика\n№1\nОтвет: 2"], [pic("№1"), pic("№1")]).map((f) => f.length), [1, 1]);
-  // кавычка в заголовке не выходит из атрибута, страница запрещает скрипты и загрузку из сети
-  assert.ok(taskHtml('Вариант 1" style="color:red\nОтвет: 1', []).includes('data-title="Вариант 1&quot; style=&quot;color:red"'));
-  assert.ok(pageHtml(["№1\nОтвет: 1"], [], "", "").includes(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:">`));
-  assert.ok(taskHtml(parts[2], figs[2]).includes(">нет такого</text>")); // у чужого рисунка подпись остаётся
 });
 
 test("ответ модели: берётся решение, а не заметки между проверками в песочнице", () => {
@@ -482,24 +511,12 @@ test("картинка: после таймаута загрузки по ссы
   }
 });
 
-test("знак процента и разряды числа в формуле не пропадают на странице; единица не отрывается от формулы", () => {
-  const text = (html: string) => html.replace(/<[^>]+>/g, "").replace(/\s+/g, "");
-  assert.equal(text(tex("12% + 3 = 15")), "12%+3=15"); // без черты перед % KaTeX счёл бы остаток комментарием
-  assert.equal(text(tex("r = 10\\%")), "r=10%"); // уже с чертой: вторая не добавляется
-  assert.equal((tex("S = 1 320 000").match(/margin-right:0\.1667em/g) ?? []).length, 2); // между разрядами стоит тонкий пробел
-  assert.equal((tex("S = 1320000").match(/margin-right:0\.1667em/g) ?? []).length, 0);
-  assert.equal(text(tex("x = 5 + 3")), "x=5+3"); // обычные пробелы в формуле по-прежнему ничего не значат
-  assert.match(inline("Итого $AC = 12$ см."), /<span class="glue"><span class="f">.*<\/span>\u00a0см\.<\/span>$/);
-  assert.ok(!inline("Здесь $x = 5$ получается при подстановке.").includes('class="glue"')); // длинное слово не приклеивается
-  assert.ok(!inline("$x = 5$ и $y = 6$").includes('class="glue"') || inline("$x = 5$ и $y = 6$").includes("\u00a0и")); // союз из одной буквы можно приклеить, формулы при этом целы
-});
-
 test("текст для тетради: строка «Ответ: сочинение, N слов» уходит в заголовок, отсылка «в решении» убирается", () => {
   assert.equal(tidy("№27\nТекст сочинения. Второе предложение.\nОтвет: сочинение, 250 слов."), "№27 · 250 слов\nТекст сочинения. Второе предложение.");
   assert.equal(tidy("№1\n1) CH₃–CH₃ + Cl₂ → CH₃–CH₂Cl + HCl\n2) ещё уравнение\nОтвет: уравнения 1)–2) в решении."), "№1\n1) CH₃–CH₃ + Cl₂ → CH₃–CH₂Cl + HCl\n2) ещё уравнение");
   // обычный ответ, ответ с полезным хвостом и код остаются как есть
   for (const p of ["№3\nx = 5\nОтвет: 5", "№9\nтекст\nОтвет: программа в решении; нужен файл 17.txt.", "№2\n```\nprint(1)\n```\nОтвет: программа в решении."]) assert.equal(tidy(p), p);
-  assert.deepEqual(compose(["№1\nРешение первого.\nОтвет: 4", "№27\nТекст сочинения. Ещё.\nОтвет: сочинение, 250 слов."], 12_000), ["✅ Ответы\n№1: 4\n№27: сочинение, 250 слов.\n——————————\n№1\nРешение первого.\nОтвет: 4\n——————————\n№27 · 250 слов\nТекст сочинения. Ещё."]);
+  assert.deepEqual(compose(["№1\nРешение первого.\nОтвет: 4", "№27\nТекст сочинения. Ещё.\nОтвет: сочинение, 250 слов."], 12_000), ["✅ Ответы\n№1: 4\n№27: сочинение, 250 слов.", "№1\nРешение первого.\nОтвет: 4", "№27 · 250 слов\nТекст сочинения. Ещё."]);
   assert.equal(card(["№1\n1) уравнение\nОтвет: уравнения 1)–4) в решении."]), "✅ Ответы\n№1: см. решение");
   // длинный ответ в списке режется после целого пункта, а не посреди слова
   const long = card([`№2\nОтвет: ${"да, действует; "}${"невесомость возникает потому что космонавт и станция свободно падают вместе с одинаковым ускорением, ".repeat(2)}конец`]);
@@ -543,13 +560,6 @@ test("оборванный поток: размышления оценивают
   assert.equal(thinkGuess(60_000, false, 64_000), 3_000);
   assert.equal(thinkGuess(60_000, true, 64_000), 6_000);
   assert.equal(thinkGuess(780_000, true, 64_000), 64_000); // весь кусок в быстром режиме: упираемся в предел запроса
-});
-
-test("в тексте листа «4-го» не рвётся по дефису, знак между словами не начинает строку", () => {
-  assert.match(inline("среднее 4-го и 5-го членов"), /<span class="nb">4-го<\/span> и <span class="nb">5-го<\/span>/);
-  assert.ok(inline("система пуля + брусок замкнута").includes("пуля\u00a0+ брусок"));
-  assert.ok(!inline("x-ось и y-ось").includes('class="nb"'));
-  assert.ok(!inline("в 1990-х годах").includes("<span class=\"nb\">1990-х годах"));
 });
 
 test("отсылка «в решении»: значение не обрезается и не пропадает, чистая отсылка убирается", () => {
@@ -612,12 +622,6 @@ test("отсылка «в решении»: перечисление и слов
   assert.equal(card(["№3\nкод\nОтвет: программа в решении."]), "✅ Ответы\n№3: см. решение");
 });
 
-test("окончание порядкового сразу за формулой приклеено к ней: «$n$-й член»", () => {
-  assert.match(inline("Получаем $n$-й член"), /<span class="glue"><span class="f">.*<\/span>-й<\/span> член$/);
-  assert.match(inline("для $k$-го, а не"), /<span class="glue">.*-го,<\/span> а не$/);
-  assert.ok(!inline("разность $a$ - $b$").includes('class="glue"'));
-});
-
 test("отсылка «в решении»: второе предложение ответа и пометка о неполноте не срезаются", () => {
   const list = (line: string) => card([`№1\nрешение\nещё строка\nОтвет: ${line}`]).split("\n")[1].replace("№1: ", "");
   const kept = (line: string) => tidy(`№1\nрешение\nещё строка\nОтвет: ${line}`).split("\n").at(-1);
@@ -659,35 +663,3 @@ test("отсылка «в решении»: знак вопроса остаёт
   }
 });
 
-test("единица с косой чертой не рвётся и держится за формулу", () => {
-  const h = inline("$a \\approx 2{,}8$ м/с², тогда");
-  assert.ok(h.includes('class="glue"') && h.endsWith(' <span class="nb">м/с²</span>,</span> тогда'), h.slice(-80));
-  assert.ok(inline("скорость 72 км/ч и 20 м/с.").includes('72 <span class="nb">км/ч</span> и 20 <span class="nb">м/с</span>.'));
-  assert.ok(inline("$c = 4200$ Дж/(кг·°C)").endsWith('<span class="nb">Дж/(кг·°C)</span>'));
-  // дробь из чисел и путь с косой чертой единицей не считаются
-  assert.ok(!inline("ответ 3/4 или 1/2").includes('class="nb"'));
-  assert.ok(!inline("файл data/input/17.txt").includes('class="nb">data'));
-});
-
-test("дробь из чисел с пробелом между разрядами пишется делением, без скобок вокруг числа", () => {
-  assert.equal(plainText("$i = \\dfrac{I}{K} = \\dfrac{24\\,576}{4096} = 6$ бит"), "i = I/K = 24 576 : 4096 = 6 бит");
-  assert.equal(plainText("$\\dfrac{131\\,072}{32\\,768} = 4$"), "131 072 : 32 768 = 4");
-  assert.equal(plainText("$2 \\cdot \\dfrac{24\\,576}{4096}$"), "2 · 24 576 : 4096");
-  // там, где порядок действий изменился бы, деление стоит в скобках
-  assert.equal(plainText("$8 : \\dfrac{24\\,576}{4096}$"), "8 : (24 576 : 4096)");
-  assert.equal(plainText("$\\dfrac{1\\,000}{3}x$"), "(1 000 : 3)x");
-  // обычные дроби записаны по-прежнему
-  assert.equal(plainText("$\\dfrac{24576}{4096}$"), "24576/4096");
-  assert.equal(plainText("$2\\dfrac{1}{3}$"), "2 1/3");
-  assert.equal(plainText("$\\dfrac{5 \\cdot 4}{2}$"), "(5 · 4)/2");
-  assert.equal(plainText("$\\dfrac{1\\,000 + x}{3}$"), "(1 000 + x)/3");
-  // после буквы, степени, скобки дробь это множитель: число остаётся в своих скобках, как раньше
-  assert.equal(plainText("$x\\dfrac{24\\,576}{4096}$"), "x(24 576)/4096");
-  assert.equal(plainText("$2^3\\dfrac{1\\,000}{8}$"), "2³(1 000)/8");
-  assert.equal(plainText("$(2+3)\\dfrac{1\\,000}{8}$"), "(2+3)(1 000)/8");
-  assert.equal(plainText("$\\pi\\dfrac{1\\,000}{8}$"), "π(1 000)/8");
-  // после знака и перед косой чертой порядок действий не меняется
-  assert.equal(plainText("$1 - \\dfrac{24\\,576}{4096}$"), "1 − 24 576 : 4096");
-  assert.equal(plainText("$\\dfrac{24\\,576}{4096} / 3$"), "(24 576 : 4096) / 3");
-  assert.equal(plainText("$\\dfrac{30\\,720\\,000}{8}$ байт"), "30 720 000 : 8 байт");
-});
