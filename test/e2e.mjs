@@ -684,7 +684,8 @@ try {
   ok(await until(() => of("907").some((c) => c.method === "sendFileByUrl"), 30_000), "загрузка сломана: рисунок ушёл по ссылке");
   const byUrl = of("907").find((c) => c.method === "sendFileByUrl");
   ok(byUrl?.png && byUrl.status === 200 && byUrl.type === "image/png" && byUrl.bytes > 3000 && /\?img=[0-9a-f]{96}$/.test(byUrl.url), "по ссылке отдаётся настоящий PNG", JSON.stringify({ ...byUrl, body: undefined }));
-  ok(/^risunok-\w+-1\.png$/.test(byUrl.fileName) && vis(byUrl.caption) === "Рисунок 1 из 1" && answers("907").length === 3, "по ссылке: имя файла и подпись на месте, остальной ответ дошёл", JSON.stringify({ ...byUrl, body: undefined }));
+  // (рисунок стоит между заданиями: текст следующего задания приходит уже после него)
+  ok(/^risunok-\w+-1\.png$/.test(byUrl.fileName) && vis(byUrl.caption) === "Рисунок 1 из 1" && (await until(() => answers("907").length === 3, 20_000)), "по ссылке: имя файла и подпись на месте, остальной ответ дошёл", JSON.stringify({ ...byUrl, body: undefined }));
   flags.uploadBroken = false;
 
   // --- воркер внезапно перезапустился посреди решения (обновление кода, сбой площадки) ---
