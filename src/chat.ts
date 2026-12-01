@@ -182,8 +182,9 @@ interface Job {
 }
 
 // Сообщение с ответом: текст; рисунок, который ещё не отрисован (svg: его номер в job.svgs, tries: сколько раз рендер начинали);
-// готовая картинка из хранилища с подписью
-type Out = string | { svg: number; name: string; caption: string; tries?: number } | { img: string; name: string; caption?: string };
+// готовая картинка из хранилища с подписью (late: шлюз её один раз не взял, и она пропустила текст вперёд;
+// unsure: с этого времени она могла уйти, перед повтором сверяемся с журналом шлюза)
+type Out = string | { svg: number; name: string; caption: string; tries?: number } | { img: string; name: string; caption?: string; late?: boolean; unsure?: number };
 
 const photoKeys = (p: PhotoMeta) => Array.from({ length: p.n }, (_, i) => `photo:${p.id}:${i}`);
 // в начале id стоит время: старые картинки потом находятся по ключу, без чтения самих картинок
@@ -862,13 +863,37 @@ export class Chat extends DurableObject<Env> {
       // в памяти ответ лежит таким, каким его написала модель
       await this.db.put({ hist: this.trimHistory([...(await this.history()), { role: "user", content: turn }, { role: "assistant", content: job.body || "[рисунок]" }]), [key]: job });
     };
+    // Итоговые пометки уходят тоже сразу после текста, до оставшихся рисунков: если шлюз потом не возьмёт рисунок,
+    // человек всё равно узнает, что ответ оборван или не перепроверен. Каждая уходит один раз.
+    const notes = async () => {
+      const a = job.done!;
+      if (a.empty && !job.svgs.length) return; // пустой ответ: о нём скажет итог
+      if (!a.noted && (a.refused || a.cut)) {
+        a.noted = true; // пометка уходит один раз, даже если объект перезапустится до конца работы
+        await save();
+        if (a.refused) await this.say(chatId, "(дорешал не всё: пересними оставшиеся задания)");
+        if (a.cut) await this.say(chatId, a.capped ?? CUT_NOTE); // оборван лимитом: прислать остальное отдельно сейчас не выйдет, поэтому говорим про лимит
+      }
+      if (job.verified === "failed" && !a.unchecked) {
+        // человеку обещали перепроверку, а она не состоялась: говорим об этом один раз
+        a.unchecked = true;
+        await save();
+        await this.say(chatId, UNCHECKED);
+      }
+    };
+    const texted = async () => {
+      await remember();
+      await notes();
+    };
+    // текста в очереди уже нет (ушёл до перезапуска объекта, или в ответе одни рисунки): память и пометки не ждут рисунков
+    if (!job.outbox.some((x) => typeof x === "string")) await texted();
     const sending = Date.now();
     try {
-      await this.flush(key, job, chatId, origin, stop, remember);
+      await this.flush(key, job, chatId, origin, stop, texted);
     } finally {
       lap(job, "send", sending);
     }
-    await remember();
+    await texted();
 
     // 5. Итог
     const a = job.done!;
@@ -876,21 +901,9 @@ export class Chat extends DurableObject<Env> {
     if (a.empty && !job.svgs.length) {
       return await this.finish(key, job, chatId, a.refused ? "Не получилось решить. Пересними задание." : a.cut ? "Задание слишком длинное. Сфоткай одно задание." : "Пустой ответ. Пришли фото ещё раз.");
     }
-    if (!a.noted && (a.refused || a.cut)) {
-      a.noted = true; // пометка уходит один раз, даже если объект перезапустится до конца работы
-      await this.db.put(key, job);
-      if (a.refused) await this.say(chatId, "(дорешал не всё: пересними оставшиеся задания)");
-      if (a.cut) await this.say(chatId, a.capped ?? CUT_NOTE); // оборван лимитом: прислать остальное отдельно сейчас не выйдет, поэтому говорим про лимит
-    }
-    if (job.verified === "failed" && !a.unchecked) {
-      // человеку обещали перепроверку, а она не состоялась: говорим об этом один раз
-      a.unchecked = true;
-      await this.db.put(key, job);
-      await this.say(chatId, UNCHECKED);
-    }
     if (job.lost && !a.nodraw) {
       a.nodraw = true;
-      await this.db.put(key, job);
+      await save(); // (через save: после «стоп» удалённое задание записью не воскрешаем)
       await this.say(chatId, `(рисунков не получилось: ${job.lost})`);
     }
     await this.finish(key, job, chatId);
@@ -970,6 +983,8 @@ export class Chat extends DurableObject<Env> {
         await keep();
         continue;
       }
+      // рисунок, который в прошлый раз пропустил текст вперёд: отметка «мог уйти» хранится при нём
+      if (typeof item !== "string" && item.unsure && !job.unsure) job.unsure = item.unsure;
       let gone = false; // рисунок, который отправить не вышло: остальной ответ из-за него не теряем
       if (job.unsure && (await this.green.wasSent(chatId, job.unsure, typeof item === "string" ? { text: item } : { file: item.name, caption: item.caption }))) {
         await this.note("шлюз ответил с опозданием, сообщение уже в чате: повторно не шлю");
@@ -990,7 +1005,18 @@ export class Chat extends DurableObject<Env> {
           if (permanent(e) && typeof item === "string") throw new Fatal(why);
           if (permanent(e)) (console.log("drawing:", this.hide(why)), (gone = true));
           else {
-            job.unsure = e instanceof GreenError && e.timeout ? at : undefined;
+            const maybe = e instanceof GreenError && e.timeout ? at : undefined;
+            // Шлюз сейчас не берёт картинку, а за ней ещё есть текст: рисунок пропускает его вперёд и уходит в конце.
+            // Так сбой одной картинки не держит остальные задания. Второй раз рисунок не переставляем: ждём шлюз.
+            if (typeof item !== "string" && !item.late && job.outbox.some((x) => typeof x === "string")) {
+              job.outbox.shift();
+              job.outbox.push({ ...item, late: true, unsure: maybe });
+              job.unsure = undefined;
+              await keep();
+              await this.note(`шлюз не взял рисунок, отправлю его после текста: ${this.hide(why).slice(0, 100)}`);
+              continue;
+            }
+            job.unsure = maybe;
             await keep();
             throw new Delivery(why);
           }
