@@ -186,6 +186,8 @@ interface Job {
 // unsure: с этого времени она могла уйти, перед повтором сверяемся с журналом шлюза)
 type Out = string | { svg: number; name: string; caption: string; tries?: number } | { img: string; name: string; caption?: string; late?: boolean; unsure?: number };
 
+// рисунок, который шлюз один раз не взял и который пропустил текст вперёд
+const late = (x: Out): boolean => typeof x !== "string" && "img" in x && Boolean(x.late);
 const photoKeys = (p: PhotoMeta) => Array.from({ length: p.n }, (_, i) => `photo:${p.id}:${i}`);
 // в начале id стоит время: старые картинки потом находятся по ключу, без чтения самих картинок
 const imageId = () => Date.now().toString(16).padStart(12, "0") + crypto.randomUUID().replace(/-/g, "").slice(0, 20);
@@ -885,8 +887,6 @@ export class Chat extends DurableObject<Env> {
       await remember();
       await notes();
     };
-    // текста в очереди уже нет (ушёл до перезапуска объекта, или в ответе одни рисунки): память и пометки не ждут рисунков
-    if (!job.outbox.some((x) => typeof x === "string")) await texted();
     const sending = Date.now();
     try {
       await this.flush(key, job, chatId, origin, stop, texted);
@@ -947,7 +947,8 @@ export class Chat extends DurableObject<Env> {
 
   // Отправка готового ответа по одному сообщению. Шлюз отказал по существу (квота, доступ): повторять бесполезно.
   // Шлюз не ответил вовсе: сообщение могло уйти, поэтому перед повтором смотрим в его журнал исходящих.
-  // texted: вызывается, когда из очереди ушло последнее текстовое сообщение (дальше только рисунки)
+  // texted: вызывается, когда текст ушёл весь и рисунок последнего задания тоже (в очереди пусто или остались только рисунки,
+  // которые шлюз не взял с первого раза), а также перед тем, как ждать шлюз с оставшимися рисунками
   private async flush(key: string, job: Job, chatId: string, origin: string, stop: AbortSignal, texted?: () => Promise<void>) {
     const keep = async () => {
       if (stop.reason instanceof Stopped) throw stop.reason; // «стоп» удалил задание: не воскрешаем его записью
@@ -983,8 +984,8 @@ export class Chat extends DurableObject<Env> {
         await keep();
         continue;
       }
-      // рисунок, который в прошлый раз пропустил текст вперёд: отметка «мог уйти» хранится при нём
-      if (typeof item !== "string" && item.unsure && !job.unsure) job.unsure = item.unsure;
+      // рисунок, который в прошлый раз пропустил текст вперёд: отметка «мог уйти» хранится при нём (берём самую раннюю)
+      if (typeof item !== "string" && item.unsure) job.unsure = Math.min(job.unsure ?? Infinity, item.unsure);
       let gone = false; // рисунок, который отправить не вышло: остальной ответ из-за него не теряем
       if (job.unsure && (await this.green.wasSent(chatId, job.unsure, typeof item === "string" ? { text: item } : { file: item.name, caption: item.caption }))) {
         await this.note("шлюз ответил с опозданием, сообщение уже в чате: повторно не шлю");
@@ -1010,7 +1011,10 @@ export class Chat extends DurableObject<Env> {
             // Так сбой одной картинки не держит остальные задания. Второй раз рисунок не переставляем: ждём шлюз.
             if (typeof item !== "string" && !item.late && job.outbox.some((x) => typeof x === "string")) {
               job.outbox.shift();
-              job.outbox.push({ ...item, late: true, unsure: maybe });
+              // место: сразу за последним текстом, после рисунков, отложенных раньше (так рисунки сохраняют свой порядок)
+              let to = job.outbox.findLastIndex((x) => typeof x === "string") + 1;
+              while (to < job.outbox.length && late(job.outbox[to])) to++;
+              job.outbox.splice(to, 0, { ...item, late: true, unsure: maybe });
               job.unsure = undefined;
               await keep();
               await this.note(`шлюз не взял рисунок, отправлю его после текста: ${this.hide(why).slice(0, 100)}`);
@@ -1018,6 +1022,8 @@ export class Chat extends DurableObject<Env> {
             }
             job.unsure = maybe;
             await keep();
+            // текст уже весь в чате, не уходит только рисунок: память чата и итоговые пометки его не ждут
+            if (texted && job.sent > 0 && !job.outbox.some((x) => typeof x === "string")) await texted();
             throw new Delivery(why);
           }
         }
@@ -1032,7 +1038,8 @@ export class Chat extends DurableObject<Env> {
       }
       job.down = 0;
       await keep();
-      if (texted && typeof item === "string" && !job.outbox.some((x) => typeof x === "string")) await texted();
+      // текст ушёл весь, и рисунок последнего задания (он стоит сразу за ним) тоже: пометка не должна встать между ними
+      if (texted && !job.outbox.some((x) => typeof x === "string") && (!job.outbox.length || late(job.outbox[0]))) await texted();
     }
   }
 
