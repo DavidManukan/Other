@@ -556,11 +556,11 @@ export class Chat extends DurableObject<Env> {
     const f = t.match(/^fast\s+(вкл|выкл|on|off)$/);
     if (effort === undefined && !f) return false;
     if (!f && !isEffort(effort)) {
-      await this.green.send(chatId, "Не понял режим. Сколько думать (меняет хозяин): быстро, средне, умно, макс.");
+      await this.green.send(chatId, "Не понял. Сколько думать (меняет хозяин): быстро, средне, умно, макс.");
       return true;
     }
     if (!(await this.isOwner(chatId))) {
-      await this.green.send(chatId, `Режим меняет только хозяин бота. Если это ты, добавь в Cloudflare переменную OWNER со значением ${chatId}`);
+      await this.green.send(chatId, `Сколько думать, меняет только хозяин бота. Если это ты, добавь в Cloudflare переменную OWNER со значением ${chatId}`);
       return true;
     }
     if (f) {
@@ -571,7 +571,7 @@ export class Chat extends DurableObject<Env> {
     }
     if (!isEffort(effort)) return true; // (сюда не доходит: незнакомое слово разобрано выше)
     await this.db.put<Opts>("opts", { ...((await this.db.get<Opts>("opts")) ?? {}), effort });
-    await this.green.send(chatId, `Режим: ${effort} ✅${effort === "low" ? " (быстрее и дешевле)" : effort === "xhigh" || effort === "max" ? " (дольше и дороже)" : ""}`);
+    await this.green.send(chatId, `Думает: ${effort} ✅${effort === "low" ? " (быстрее и дешевле)" : effort === "xhigh" || effort === "max" ? " (дольше и дороже)" : ""}`);
     return true;
   }
 
@@ -688,8 +688,10 @@ export class Chat extends DurableObject<Env> {
           return;
         }
         await this.db.delete(key);
-        await this.note("шлюз не принимал сообщения около часа: ответ не доставлен");
-        return void (await this.say(chatId, "⚠️ Не смог отправить ответ. Пришли фото ещё раз."));
+        // весь текст уже в чате, не ушли только рисунки: фото заново присылать незачем
+        const textDone = job.sent > 0 && !job.outbox.some((x) => typeof x === "string");
+        await this.note(textDone ? "шлюз не принимал рисунки около часа: ответ ушёл без них" : "шлюз не принимал сообщения около часа: ответ не доставлен");
+        return void (await this.say(chatId, textDone ? "(рисунки отправить не вышло)" : "⚠️ Не смог отправить ответ. Пришли фото ещё раз."));
       }
       const retry = job.tries < MAX_TRIES;
       if (e instanceof Timeout && retry) {
@@ -843,20 +845,30 @@ export class Chat extends DurableObject<Env> {
 
     // 4. Раскладываем ответ по сообщениям и отправляем
     if (!job.packed) await this.pack(job, save);
+    else if (job.lost === undefined) {
+      // Ответ разложила прошлая версия бота: в её очереди только текст, рисунки она слала потом. Ставим их в конец очереди.
+      job.outbox.push(...this.drawings(job, job.svgs.map((_s, i) => i)).slice(job.drawn));
+      job.lost = 0;
+      await save();
+    }
+    // Память чата и задание без вопроса пишем одной записью: после перезапуска пара не добавится второй раз.
+    // Пишем, как только ушёл весь текст: если шлюз потом не возьмёт рисунок, решение в памяти чата всё равно останется.
+    const remember = async () => {
+      const turn = job.turn;
+      if (!turn) return;
+      job.turn = undefined;
+      job.parts = undefined;
+      if (epoch !== this.epoch || !(job.body || job.svgs.length)) return;
+      // в памяти ответ лежит таким, каким его написала модель
+      await this.db.put({ hist: this.trimHistory([...(await this.history()), { role: "user", content: turn }, { role: "assistant", content: job.body || "[рисунок]" }]), [key]: job });
+    };
     const sending = Date.now();
     try {
-      await this.flush(key, job, chatId, origin, stop);
+      await this.flush(key, job, chatId, origin, stop, remember);
     } finally {
       lap(job, "send", sending);
     }
-    // Память чата и задание без вопроса пишем одной записью: после перезапуска пара не добавится второй раз
-    const turn = job.turn;
-    job.turn = undefined;
-    job.parts = undefined;
-    if (turn && epoch === this.epoch && (job.body || job.svgs.length)) {
-      // в памяти ответ лежит таким, каким его написала модель
-      await this.db.put({ hist: this.trimHistory([...(await this.history()), { role: "user", content: turn }, { role: "assistant", content: job.body || "[рисунок]" }]), [key]: job });
-    }
+    await remember();
 
     // 5. Итог
     const a = job.done!;
@@ -890,6 +902,7 @@ export class Chat extends DurableObject<Env> {
   private async pack(job: Job, save: () => Promise<void>) {
     job.outbox = this.drawings(job, layout((job.parts ?? []).map(plainText), job.svgs, MSG_MAX));
     job.packed = true;
+    job.lost = 0;
     await save();
   }
 
@@ -909,14 +922,20 @@ export class Chat extends DurableObject<Env> {
       await save();
     }
     await this.flush(key, job, chatId, origin, stop);
-    if (job.lost) await this.say(chatId, `(рисунков не получилось: ${job.lost})`);
+    if (job.lost) {
+      const n = job.lost;
+      job.lost = 0; // пометка уходит один раз, даже если объект перезапустится до конца работы
+      await save();
+      await this.say(chatId, `(рисунков не получилось: ${n})`);
+    }
     await this.finish(key, job, chatId);
     await this.sweep();
   }
 
   // Отправка готового ответа по одному сообщению. Шлюз отказал по существу (квота, доступ): повторять бесполезно.
   // Шлюз не ответил вовсе: сообщение могло уйти, поэтому перед повтором смотрим в его журнал исходящих.
-  private async flush(key: string, job: Job, chatId: string, origin: string, stop: AbortSignal) {
+  // texted: вызывается, когда из очереди ушло последнее текстовое сообщение (дальше только рисунки)
+  private async flush(key: string, job: Job, chatId: string, origin: string, stop: AbortSignal, texted?: () => Promise<void>) {
     const keep = async () => {
       if (stop.reason instanceof Stopped) throw stop.reason; // «стоп» удалил задание: не воскрешаем его записью
       await this.db.put(key, job);
@@ -987,6 +1006,7 @@ export class Chat extends DurableObject<Env> {
       }
       job.down = 0;
       await keep();
+      if (texted && typeof item === "string" && !job.outbox.some((x) => typeof x === "string")) await texted();
     }
   }
 
@@ -1282,7 +1302,7 @@ export class Chat extends DurableObject<Env> {
           if (merged.lost.length) throw new Busy(`исправление не удалось поставить на место: ${merged.lost.join(", ")}`);
           if (merged.changed.length) {
             job.parts = merged.parts;
-            job.svgs = merged.svgs.slice(0, MAX_DRAWINGS);
+            job.svgs = merged.svgs.slice(-MAX_DRAWINGS); // рисунки исправления стоят в конце: при переполнении остаются они
             job.body = merged.parts.join("\n\n");
             done.empty = false;
             return await close("fixed", `вторая проверка нашла ошибку, ответ исправлен до отправки: ${merged.changed.join(", ")}`);

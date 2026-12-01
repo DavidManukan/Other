@@ -20,7 +20,7 @@ export function subscripts(text: string, sub: (d: string) => string): string {
 // Признаки задания про электронную таблицу: слово «ячейка», формула «=A1*B2», ссылка со знаком $ ($A$1, C$3).
 // В таком задании C2 и A1 это ячейки, а не углерод с индексом: индексы там не ставим.
 // То же в шахматной задаче: a1 и h8 это клетки доски, а не члены последовательности.
-const SHEET = /ячейк|[Ээ]лектронн\S* таблиц|Excel|[Шш]ахмат|[Лл]ад(?:ья|ьи|ью|ье|ей|ьей|ьям|ьями|ьях)(?![а-яё])|[Фф]ерз[ьяюеёи]|(?<![^\s"'«(`])=\$?[A-Z]{1,3}\$?\d|\$[A-Z]{1,3}\$\d|[A-Z]{1,3}\$\d/;
+const SHEET = /[Яя]чейк|[Ээ]лектронн\S* таблиц|Excel|[Шш]ахмат|[Лл]ад(?:ья|ьи|ью|ье|ей|ьей|ьям|ьями|ьях)(?![а-яё])|[Фф]ерз[ьяюеёи]|(?<![^\s"'«(`])=\$?[A-Z]{1,3}\$?\d|\$[A-Z]{1,3}\$\d|[A-Z]{1,3}\$\d/;
 export const sheetContext = (text: string): boolean => SHEET.test(text);
 // sheet: текст из задания про электронную таблицу (по умолчанию определяется по самому тексту)
 export function prettyMath(text: string, sheet = sheetContext(text)): string {
@@ -31,8 +31,11 @@ export function prettyMath(text: string, sheet = sheetContext(text)): string {
     const t = (sheet ? piece : subscripts(piece.replace(ION, (_m, el: string, d: string, sign: string) => el + SUP[d] + SUP[sign]), (d) => conv(d, SUB) ?? d))
       .replace(/(?<![А-Яа-я])(мм|см|дм|км|м)([23])(?!\d)/g, (_m, u, d) => u + SUP[d]); // см2 -> см²
     return t
-      .replace(/\^\{([^{}]{1,12})\}|\^\(([^()]{1,12})\)/g, (m, a, b) => (b ? conv(`(${b})`, SUP) : conv(a, SUP)) ?? m)
-      .replace(/\^([−-]?[0-9]+|[nixyabcdekmpt](?![a-zA-Z]))/g, fix(SUP))
+      // показатель в скобках: число со знаком и одна буква становятся значками без скобок (10^(-3) -> 10⁻³),
+      // составной остаётся как написан («2^(n + 1)», «e^(-x)»): мелкие надстрочные скобки на экране очков не разобрать
+      .replace(/\^\{([^{}]{1,12})\}|\^\(([^()]{1,12})\)/g, (m, a, b) => (b ? (/^\s*[−-]?\d+\s*$|^\s*[a-z]\s*$/.test(b) ? conv(b, SUP) : null) : conv(a, SUP)) ?? m)
+      // (десятичный показатель «5^0,36» не трогаем: иначе вышло бы «5⁰,36»)
+      .replace(/\^([−-]?[0-9]+(?![.,]?\d)|[nixyabcdekmpt](?![a-zA-Z]))/g, fix(SUP))
       .replace(/_\{([^{}]{1,12})\}/g, fix(SUB))
       .replace(/(?<=[A-Za-zА-Яа-я)\]])_([0-9]+|[aeoxnmkt](?![a-zA-Z]))/g, fix(SUB))
       .replace(/([\^_])\{([^{}\n]*)\}/g, "$1($2)"); // степень без надстрочных знаков: «x^(2k+1)», фигурных скобок в тексте не остаётся
@@ -59,7 +62,8 @@ export function splitAnswer(raw: string): { text: string; svgs: string[] } {
     // запись формул LaTeX приводим к одному виду («$…$» в одной строке) здесь, один раз.
     // Жирный шрифт Markdown («**Ответ:**») снимаем, но степень в строке кода («a**2 + b**2») не трогаем:
     // у выделения звёздочки стоят на границах слова, у степени внутри него.
-    return normalizeMath(t.replace(/(?<![\p{L}\p{N}*)\]])\*\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*\*(?![\p{L}\p{N}*(])/gu, "$1").replace(/^([ \t]*)(?:\*|__)Ответ:?(?:\*|__):?/gm, "$1Ответ:").replace(/^#{1,6}\s+/gm, ""));
+    // Выделение одной звёздочкой снимаем только вокруг слов («*Дано:* m = 2 кг»): в формуле между звёздочками стоят знаки.
+    return normalizeMath(t.replace(/(?<![\p{L}\p{N}*)\]])\*\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*\*(?![\p{L}\p{N}*(])/gu, "$1").replace(/(?<=^|\s)\*(\p{L}[\p{L} ]{0,40}:?)\*(?=$|[\s.,:;!?)])/gmu, "$1").replace(/^([ \t]*)(?:\*|__)Ответ:?(?:\*|__):?/gm, "$1Ответ:").replace(/^#{1,6}\s+/gm, ""));
   }).join("").replace(/\n{3,}/g, "\n\n").trim();
   return { text, svgs };
 }
@@ -134,32 +138,45 @@ export function tableAt(lines: string[], i: number): { rows: string[][]; end: nu
   const n = Math.max(...rows.map((r) => r.length));
   return { rows: rows.map((r) => Array.from({ length: n }, (_, j) => r[j] ?? "")), end };
 }
-export const textTable = (rows: string[][]): string => rows.map((r) => r.join(" | ").replace(/ {2,}/g, " ").trim()).join("\n");
+// Пустая ячейка и ячейка из одного дефиса идут коротким тире: иначе не видно, в каком столбце значение,
+// а строку, которая начинается с «- », WhatsApp принял бы за пункт списка.
+// Пару звёздочек из соседних ячеек WhatsApp тоже сделал бы жирной: проверяем готовую строку.
+export const textTable = (rows: string[][]): string => rows.map((r) => stars(r.map((c) => (c === "" || c === "-" ? "–" : c)).join(" | "))).join("\n");
 
 // Знаки с клавиатуры: умножение «*», минус «-», деление «/». Модель пишет так сама; сюда попадает то, что она написала
 // по привычке или формулой LaTeX. Знак × между родителями в скрещивании (♀Aa × ♂aa) остаётся.
 const signs = (line: string): string => {
-  const cross = !/[♀♂]/.test(line);
   // код в `…` не трогаем: в нём знаки значат своё
   const t = line.split(/(`[^`\n]+`)/).map((piece, i) => {
     if (i % 2) return piece;
-    // (пометка справа от преобразования «| ·4» остаётся отдельно от своей черты: «| *4»)
-    const out = piece.replace(/(\|[ \t])?\s*[·⋅∙]\s*/g, (_m, bar?: string) => (bar ? "| *" : "*")).replace(/−/g, "-").replace(/\s*÷\s*/g, "/");
-    return cross ? out.replace(/(?<=[\p{L}\p{N})\]])\s*×\s*(?=[\p{L}\p{N}(\[√-])/gu, "*") : out;
+    return piece
+      // (пометка справа от преобразования «| ·4» остаётся отдельно от своей черты: «| *4»;
+      // точка в кристаллогидрате CuSO₄·5H₂O это не умножение)
+      .replace(/(\|[ \t])?\s*[·⋅∙](?!\d*H[₂2]O)\s*/g, (_m, bar?: string) => (bar ? "| *" : "*"))
+      .replace(/−/g, "-")
+      .replace(/\s*÷\s*/g, "/")
+      // знак × меняем только между числами и скобками («128×256», «2 × (3 + 1)»): между буквами это скрещивание (AA × aa)
+      .replace(/(?<=[\d)])\s*×\s*(?=[\d(√])/g, "*");
   }).join("");
-  return stars(t);
+  // WhatsApp делает из строки, которая начинается с «- », пункт списка, и минус пропадает: в формуле минус ставим слитно
+  return stars(t).replace(/^(\s*)- (?=[\d(√|]|[A-Za-zα-ωΑ-Ω](?![a-zа-яё]{2}))/u, "$1-");
 };
 // WhatsApp выделяет жирным текст между двумя звёздочками и сами звёздочки прячет: «(a + b)*c*(d + e)» показал бы
 // «(a + b)c(d + e)». Открывающей он считает звёздочку не после буквы или цифры, закрывающей не перед ними.
 // Строку, где такая пара есть, пишем с пробелами вокруг звёздочек: тогда выделения нет.
 const WORD = /[\p{L}\p{Nd}]/u;
-export function stars(t: string): string {
+export function stars(line: string): string {
+  // код в `…` WhatsApp не форматирует: звёздочки в нём не считаем и не раздвигаем
+  const code = line.split(/(`[^`\n]+`)/);
+  const t = code.map((piece, i) => (i % 2 ? "`".repeat(piece.length) : piece)).join("");
   const at = [...t.matchAll(/\*/g)].map((m) => m.index);
-  if (at.length < 2) return t;
+  if (at.length < 2) return line;
   const opens = (i: number) => (i === 0 || !WORD.test(t[i - 1])) && i + 1 < t.length && !/[\s*]/.test(t[i + 1]);
   const closes = (j: number) => !/[\s*]/.test(t[j - 1]) && (j + 1 >= t.length || !WORD.test(t[j + 1]));
   const risky = at.some((i, k) => opens(i) && at.slice(k + 1).some((j) => j > i + 1 && closes(j)));
-  return risky ? t.replace(/[ \t]*\*[ \t]*/g, " * ").trim() : t;
+  if (!risky) return line;
+  // (звёздочка в начале строки остаётся слитной: «* » в начале WhatsApp принял бы за пункт списка)
+  return code.map((piece, i) => (i % 2 ? piece : piece.replace(/[ \t]*\*[ \t]*/g, " * "))).join("").trim().replace(/^\* /, "*");
 }
 
 // Ответ модели -> текст для WhatsApp: формулы в строку знаками, код программ как есть, таблицы строками через черту.
@@ -399,7 +416,7 @@ export function card(parts: string[], title = "✅ Ответы"): string {
       const at = [cut.lastIndexOf("; "), cut.lastIndexOf(", "), cut.lastIndexOf(" ")].find((i) => i > 70) ?? -1;
       answer = (at > 0 ? cut.slice(0, at) : cut).replace(/[;,]$/, "") + "…";
     }
-    return `${head}: ${answer}`;
+    return stars(`${head}: ${answer}`);
   });
   return `${title}\n${lines.join("\n")}`;
 }
@@ -496,7 +513,8 @@ function valueOf(answer: string): string | null {
 }
 
 // Сообщения ответа по порядку. Первым идёт список ответов (если заданий больше одного или у списка свой заголовок),
-// дальше каждое задание своим сообщением. Краткое задание (заголовок и ответ) целиком видно в списке и отдельно не повторяется.
+// дальше каждое задание своим сообщением. Краткое задание (заголовок и ответ) целиком видно в списке и отдельно не повторяется,
+// если к нему нет рисунка: с рисунком оно идёт своим сообщением, иначе рисунок встал бы под чужое решение.
 // Задание длиннее max знаков делится по строкам на несколько сообщений.
 // Рисунок идёт сразу за своим заданием: число в раскладке это его номер в svgs. Рисунок, для которого задание не нашлось, идёт в конце.
 export function layout(parts: string[], svgs: string[], max: number, title?: string): (string | number)[] {
@@ -506,7 +524,7 @@ export function layout(parts: string[], svgs: string[], max: number, title?: str
   const own = svgs.map((s) => (parts.length === 1 ? 0 : ownerOf(s, parts)));
   const out: (string | number)[] = listed ? split(card(parts, title)) : [];
   parts.forEach((p, n) => {
-    if (!(listed && (brief(p) || bare(p)))) out.push(...split(tidy(p)));
+    if (!(listed && (brief(p) || bare(p)) && !own.includes(n))) out.push(...split(tidy(p)));
     own.forEach((at, i) => at === n && out.push(i));
   });
   own.forEach((at, i) => at < 0 && out.push(i));

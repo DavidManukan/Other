@@ -166,25 +166,25 @@ try {
   await text("913", "ping");
   ok(await until(() => texts("913").filter((t) => t.startsWith("pong")).length === 2) && !texts("913").at(-1).includes("Журнал:"), "доступ открыт: чужой номер журнал больше не видит", texts("913").at(-1));
   await text("912", "макс");
-  ok(await until(() => texts("912").some((t) => t.startsWith("Режим меняет только хозяин бота"))), "чужой чат не может поднять режим", JSON.stringify(texts("912")));
+  ok(await until(() => texts("912").some((t) => t.startsWith("Сколько думать, меняет только хозяин бота"))), "чужой чат не может поднять режим", JSON.stringify(texts("912")));
   // --- режим один: при получении фото бот режим не называет; слова прошлых версий получают короткий ответ и модели не уходят ---
   await photo("914", "M914A");
   ok(await until(() => answers("914").length === 3, 30_000) && texts("914")[0] === "📥 Принял фото, решаю.", "режим один: «принял» без слова «Режим»", JSON.stringify(texts("914")));
   const sysA = reqs("M914A")[0]?.system?.[0]?.text ?? "";
   ok(sysA.includes("Названий законов, допущений и проверки единиц нет") && sysA.includes("оформляй четырьмя частями: «Дано:», «Найти:», «Решение:», «Ответ:»") && !sysA.includes("олимпиадный режим") && !sysA.includes("ВИД:") && sysA.length < 60_000, "инструкция одна: коротко, Дано и Найти, без режимов и без вида ответа");
   const q914 = claude.length;
-  for (const word of ["олимпиадынц режим", "обычный режим", "картинкой", "текстом", "авто"]) await text("914", word);
-  ok(await until(() => texts("914").filter((t) => t.startsWith("Режим теперь один ✅")).length === 5), "слова прошлых версий: короткий ответ, что режим один", JSON.stringify(texts("914").slice(-5)));
+  for (const word of ["олимпиадынц режим", "олимпиадный режим", "обычный режим", "картинкой", "текстом", "авто"]) await text("914", word); // первое слово с опечаткой, как пишут в чате
+  ok(await until(() => texts("914").filter((t) => t.startsWith("Режим теперь один ✅")).length === 6), "слова прошлых версий: короткий ответ, что режим один", JSON.stringify(texts("914").slice(-6)));
   ok(claude.length === q914, "слова прошлых версий модели не уходят");
   await text("914", "ping");
   ok(await until(() => texts("914").some((t) => t.startsWith("pong"))) && !/режим:|решение:|картинкой|олимпиад/.test(texts("914").at(-1)), "ping: ни вида ответа, ни режима записи", texts("914").at(-1));
   await text("914", "режим подробный");
-  ok(await until(() => texts("914").includes("Не понял режим. Сколько думать (меняет хозяин): быстро, средне, умно, макс.")), "незнакомый режим: подсказка про то, сколько думать", JSON.stringify(texts("914").slice(-1)));
+  ok(await until(() => texts("914").includes("Не понял. Сколько думать (меняет хозяин): быстро, средне, умно, макс.")), "незнакомый режим: подсказка про то, сколько думать", JSON.stringify(texts("914").slice(-1)));
   await text("912", "fast вкл");
   await text("912", "ping");
   ok(await until(() => texts("912").some((t) => t.startsWith("pong"))) && texts("912").at(-1).includes("думает: high, fast выкл") && !texts("912").at(-1).includes("Журнал"), "чужой чат: режим прежний, ссылки на журнал нет", texts("912").at(-1));
   await text("111", "быстро");
-  ok(await until(() => texts("111").some((t) => t.startsWith("Режим: low"))), "команда «быстро»");
+  ok(await until(() => texts("111").some((t) => t.startsWith("Думает: low"))), "команда «быстро»");
   const b2 = claude.length;
   await text("111", "ещё вопрос");
   ok(await until(() => claude.length > b2) && claude[b2].output_config.effort === "low", "режим из чата применился к запросу");
@@ -743,7 +743,7 @@ try {
   await text("975", "доступ открыть");
   ok(await until(() => texts("975").some((t) => t.startsWith("Доступ открыт ✅") && t.endsWith("Настройки теперь меняет только номер из переменной OWNER.") && !t.includes("только ты"))), "полный доступ с OWNER: сузить доступ может любой номер, ему сказано, у кого теперь настройки", JSON.stringify(texts("975").slice(-1)));
   await text("975", "макс");
-  ok(await until(() => texts("975").some((t) => t.startsWith("Режим меняет только хозяин бота"))), "после сужения хозяин снова только номер из OWNER", JSON.stringify(texts("975").slice(-1)));
+  ok(await until(() => texts("975").some((t) => t.startsWith("Сколько думать, меняет только хозяин бота"))), "после сужения хозяин снова только номер из OWNER", JSON.stringify(texts("975").slice(-1)));
   // --- воркер перезапустился посреди второй проверки: готовое решение не теряется и заново не заказывается ---
   await photo("994", "S_KILLCHK S_CHKSLOW");
   ok(await until(() => reqs("S_KILLCHK").filter(isCheck).length === 1, 30_000), "перезапуск посреди проверки: проверка началась");
