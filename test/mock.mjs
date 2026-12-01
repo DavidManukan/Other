@@ -6,7 +6,8 @@ export const claude = []; // тела запросов к «Claude»
 export const counted = []; // тела запросов на бесплатный подсчёт токенов
 export const settings = { webhookUrl: "", incomingWebhook: "no" };
 // тест может «сломать» шлюз: загрузку файлов, отправку в чат, ответ на отправку (сообщение ушло, а ответа нет), выдачу фото
-export const flags = { uploadBroken: false, uploadHang: "", sendDown: "", send466: "", sendHang: "", photoDown: 0, noFable: false };
+// imageDown: шлюз не берёт картинки этого чата ни загрузкой, ни по ссылке, а текст берёт
+export const flags = { uploadBroken: false, uploadHang: "", imageDown: "", sendDown: "", send466: "", sendHang: "", photoDown: 0, noFable: false };
 // Большое фото (2,5 МБ): проверяем, что оно без потерь переживает хранение по частям
 export const BIG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(Uint8Array.from({ length: 2_500_000 }, (_, i) => (i * 31 + (i >> 8)) & 255))]);
 const counters = new Map();
@@ -205,6 +206,7 @@ function green(req, res, method, body) {
     return json({ idMessage: "OUT" + calls.length });
   }
   if (method === "sendFileByUrl") {
+    if (flags.imageDown && body.chatId.startsWith(flags.imageDown)) return (res.writeHead(503), res.end("media is down"));
     // как настоящий шлюз: сам забирает картинку по ссылке
     return fetch(body.urlFile).then(async (r) => {
       const b = Buffer.from(await r.arrayBuffer());
@@ -224,6 +226,7 @@ function green(req, res, method, body) {
 async function upload(req, res, bytes) {
   if (flags.uploadBroken) return (res.writeHead(500), res.end("upload is down"));
   const form = await new Response(bytes, { headers: { "content-type": req.headers["content-type"] } }).formData();
+  if (flags.imageDown && String(form.get("chatId")).startsWith(flags.imageDown)) return (res.writeHead(503), res.end("media is down"));
   const file = form.get("file");
   const b = Buffer.from(await file.arrayBuffer());
   calls.push({ method: "sendFileByUpload", at: Date.now(), chatId: form.get("chatId"), fileName: form.get("fileName"), caption: form.get("caption") ?? undefined, type: file.type, png: b.subarray(0, 4).toString("hex") === "89504e47", bytes: b.length, body: b });
